@@ -23,6 +23,17 @@ namespace RichAudio.Settings.InGame
         {object raw;if(d==null||!d.TryGetValue(key,out raw)||!(raw is Dictionary<string,object>))throw new FormatException();return (Dictionary<string,object>)raw;}
         private static long DeclaredCount(Dictionary<string,object> d,string key)
         {if(d==null||!d.ContainsKey(key))throw new FormatException();return Count(d,key);}
+        private static long AppliedRevision(Dictionary<string,object> wrapper,Dictionary<string,object> state,long loadedRevision)
+        {
+            string session=Text(wrapper,"session");
+            if(String.IsNullOrEmpty(session)||!state.ContainsKey("appliedSettings"))return 0;
+            try{
+                var receipt=ObjectRow(state,"appliedSettings");
+                if(!String.Equals(Text(receipt,"session"),session,StringComparison.Ordinal)||DeclaredCount(receipt,"blockSequence")>UInt32.MaxValue)return 0;
+                long revision=DeclaredCount(receipt,"revision");
+                return revision<=loadedRevision?revision:0;
+            }catch(FormatException){return 0;}
+        }
         private static string World(Dictionary<string,object> state)
         {
             object raw;var world=state.TryGetValue("acousticWorld",out raw)?raw as Dictionary<string,object>:null;
@@ -45,6 +56,8 @@ namespace RichAudio.Settings.InGame
                 (declared>0?" "+completed+"/"+eligible+" cached; "+declared+" declared":"");
         }
         public static MenuStatus Read(string json,DateTime utcNow,long savedRevision=0)
+        {return Read(json,utcNow,savedRevision,null,0);}
+        internal static MenuStatus Read(string json,DateTime utcNow,long savedRevision,string hostSession,int hostPid)
         {
             if(String.IsNullOrEmpty(json))return MenuStatus.Unavailable("No configured engine status. Save before host startup; an unconfigured host needs restart.");
             try
@@ -63,6 +76,8 @@ namespace RichAudio.Settings.InGame
                         state.TryGetValue("nativeReplacement",out raw)&&Equals(raw,false)&&reason=="GTA stock fallback")return MenuStatus.StockFallback().WithWorldDetail(World(state));
                     return MenuStatus.Unavailable(String.IsNullOrEmpty(reason)?"RichAudio output is stopped; no active processing is established.":reason).WithWorldDetail(World(state));
                 }
+                if(hostSession!=null&&(hostPid<=0||!String.Equals(Text(wrapper,"session"),hostSession,StringComparison.Ordinal)||Count(wrapper,"hostPid")!=hostPid))
+                    return MenuStatus.Unavailable("Waiting for the current RichAudio host.");
                 string acceleration=Text(state,"activeAcceleration"),device=Text(state,"gpuDevice");
                 long applied=Count(state,"gpuResultsApplied"),budget=Count(state,"pathBudget");
                 string normalized=System.Text.RegularExpressions.Regex.Replace(device.Trim(),"\\s+"," ");
@@ -72,8 +87,14 @@ namespace RichAudio.Settings.InGame
                 if(acceleration=="gpu"&&(Text(state,"gpuCapability")!="hardware-directcompute"||applied==0||String.IsNullOrWhiteSpace(device)||software))
                     return MenuStatus.Unavailable("GPU selected but completed hardware processing has not been established.");
                 long revision=Count(state,"settingsRevision");
-                string detail=revision<savedRevision?"Preferences saved; waiting for engine acknowledgement. ":"Engine report. ";
-                detail+=(Text(state,"integrationMode")=="experimental-additive"?"ADDITIVE: GTA engine audio remains. ":Text(state,"integrationMode")=="stock-fallback"?"GTA stock fallback. ":"");
+                string settingsDetail=savedRevision>0?"Preferences saved. Waiting for the host.":null;
+                if(savedRevision>0&&revision>=savedRevision){
+                    long rendererRevision=AppliedRevision(wrapper,state,revision);
+                    settingsDetail=rendererRevision==0?"Host read settings. Renderer block unconfirmed.":
+                        rendererRevision<savedRevision?"Waiting for a block with saved settings.":
+                        rendererRevision==savedRevision?"Renderer completed a block with saved settings.":"Renderer completed a block with newer settings.";
+                }
+                string detail=Text(state,"integrationMode")=="experimental-additive"?"ADDITIVE: GTA engine audio remains. ":Text(state,"integrationMode")=="stock-fallback"?"GTA stock fallback. ":"";
                 detail+="Deadline misses: "+Count(state,"qualityDeadlineMisses")+"; dropped GPU results: "+Count(state,"droppedResults")+". ";
                 if(state.ContainsKey("activeVehicles"))detail+="Vehicles: "+Count(state,"activeVehicles")+"; emitters: "+Count(state,"activeEmitters")+"; underrun frames: "+Count(state,"nativeUnderflowFrames")+". ";
                 if(state.TryGetValue("richAudioEnabled",out raw)&&raw is bool)detail+=(bool)raw?"Output enabled. ":"Owned output muted. ";
@@ -82,7 +103,7 @@ namespace RichAudio.Settings.InGame
                 bool? early=state.TryGetValue("earlyReflections",out raw)&&raw is bool?(bool?)raw:null;
                 double? level=null;if(state.TryGetValue("outputLevel",out raw)&&(raw is int||raw is long||raw is double||raw is decimal))level=Convert.ToDouble(raw,CultureInfo.InvariantCulture);
                 return MenuStatus.Measured(Text(state,"requestedQuality"),Text(state,"activeQuality"),Text(state,"requestedAcceleration"),
-                    acceleration,device,Text(state,"fallbackReason"),(int)Math.Min(budget,Int32.MaxValue),applied,detail,enabled,level,early).WithWorldDetail(World(state));
+                    acceleration,device,Text(state,"fallbackReason"),(int)Math.Min(budget,Int32.MaxValue),applied,detail,enabled,level,early,settingsDetail).WithWorldDetail(World(state));
             }
             catch{return MenuStatus.Unavailable("Invalid host status. Active processing has not been established.");}
         }

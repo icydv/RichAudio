@@ -2,10 +2,80 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {VisualState,PassiveState,presentation,DisplayCadence,RateMeter,TELEMETRY_POLL_FPS,DISPLAY_RATES,ReplayClock,project,pathStyle,parseVisualContext,visibleContext,clampFps,InstalledContextState01} from '../tools/soundmap/ui/model.mjs';
 import {observationCoordinates,modelPoint} from '../src/acoustics/engine/observed-geometry.mjs';
+import {StreamingRenderer} from '../src/acoustics/streaming/causal.mjs';
+import {collectLiveVehicleVoices} from '../tools/soundmap/live-vehicle-voices.mjs';
 const calibration={originNative:[100,200,3],axes:[[0,1,0],[-1,0,0],[0,0,1]],metresPerNativeUnit:2,basis:'declared-demonstration-scale',reference:'original-test-transform',physicalCalibration:'unverified'};
 const geometry=(generation='g1',sessionId='s1')=>({schemaVersion:1,generation,sessionId,coordinateSpace:'research-rh-z-up-metres-v1',calibration,createdAt:1000,validUntil:1500,coverage:'partial',surfaces:[{id:'finite-wall',vertices:[[0,0,0],[2,0,0],[2,0,2],[0,0,2]],openings:[]}],missingRegions:[]});
 const frame=(sequence=1,sessionId='s1',generation='g1')=>({schemaVersion:1,sequence,sessionId,geometryGeneration:generation,geometryTimeMs:1100,listener:{valid:true,position:[0,2,1],forward:[1,0,0]},sources:[{id:'owned',position:[2,2,1]}],paths:[{id:'actual',sourceId:'owned',status:'selected',order:1,vertices:[[2,2,1],[1,0,1],[0,2,1]],points:[[1,0,1]]},{id:'unavailable',sourceId:'owned',status:'unknown',vertices:null,points:null}]});
 const envelope=(f=frame(),g=geometry(),mode='live')=>({mode,frame:f,geometry:g});
+const liveVoice=(slot=0)=>({vehicle:`ride:${slot}`,model:0xf1234567+slot,context:slot===0?'player':'npc',observedGeneration:3,
+ renderGeneration:4,operatingPoint:.42,voice:'Vehicle-bank',engine:`stock:slot${slot}:engine`,exhaust:`stock:slot${slot}:exhaust`,appliedRoles:slot===0?['exhaust']:[]});
+
+test('vehicle attribution follows the mixed block, excludes released paths and checks slot reuse',()=>{
+ const voice=liveVoice(),ids=[voice.engine,voice.exhaust];
+ const renderer=new StreamingRenderer({sourceIds:ids,maxPathsPerSource:1,continuousRates:true});
+ const observation={id:voice.vehicle,model:voice.model,context:voice.context,generation:3,operatingPoint:.42};
+ const slot={index:0,generation:4,source:{vehicle:{model:'Vehicle-bank'}},vehicle:observation};
+ const engine={pipeline:{renderer,lastControl:null},slots:[slot]};
+ const sourceGenerations=Object.fromEntries(ids.map(id=>[id,2*2**32+4]));
+ const input=Object.fromEntries(ids.map(id=>[id,new Float32Array(512).fill(.01)]));
+ const mix=paths=>{
+  const frame=renderer.frame,control={frame,sourceGenerations,paths};
+  engine.pipeline.lastControl=control;renderer.accept(control);
+  renderer.process(input,new Float32Array(512),new Float32Array(512));return frame;
+ };
+ const first=mix([{id:'test-exhaust',sourceId:voice.exhaust,generation:2*2**32+4,emissionFrame:0,rate:1,bands:[.3,.3,.3],pan:0}]);
+ assert.deepEqual(collectLiveVehicleVoices(engine,first),[voice]);
+ assert.equal(collectLiveVehicleVoices(engine,first+512),undefined,'no attribution to a block that has not been mixed');
+ slot.generation=5;
+ assert.deepEqual(collectLiveVehicleVoices(engine,first)[0].appliedRoles,[],'a previous generation cannot qualify a reused source slot');
+ slot.generation=4;
+ const second=mix([]);
+ assert.ok(renderer.slots.some(path=>path.active&&!path.present),'fixture retains a DSP release tail');
+ assert.deepEqual(collectLiveVehicleVoices(engine,second),[{...voice,appliedRoles:[]}]);
+ slot.source=null;
+ assert.deepEqual(collectLiveVehicleVoices(engine,second),[],'retired source is withdrawn while its previous path releases');
+});
+
+test('live vehicle voice state is bounded to fresh authenticated acoustic frames',()=>{
+ const s=new VisualState(),p=new PassiveState(),f=frame();
+ f.liveVehicleVoices=Array.from({length:5},(_,slot)=>liveVoice(slot));
+ f.sources=[{id:'stock:slot0:exhaust',valid:true,generation:2*2**32+4,position:[2,2,1]}];
+ s.ingest(envelope(f,null),20);
+ assert.deepEqual(presentation(s,p,25).liveVehicleVoices,f.liveVehicleVoices);
+ assert.equal(presentation(s,p,25,false).liveVehicleVoices,undefined);
+ p.ingest(passiveFrame(),40,{wallNow:1000});
+ assert.equal(presentation(s,p,521).kind,'passive');
+ assert.equal(presentation(s,p,521).liveVehicleVoices,undefined);
+ const next=frame(2);next.liveVehicleVoices=[];s.ingest(envelope(next,null),522);
+ assert.deepEqual(presentation(s,p,523).liveVehicleVoices,[]);
+ s.ingest(envelope(f,null,'replay'),24);
+ assert.equal(presentation(s,p,25).liveVehicleVoices,undefined);
+});
+
+test('viewer says applied only when the frame contains the valid emitter generation',()=>{
+ const voice=liveVoice(),emitter={id:voice.exhaust,valid:true,generation:2**32+4,position:[2,2,1]};
+ const f=frame();f.liveVehicleVoices=[voice];
+ for(const sources of [[],[{...emitter,generation:2**32+3}],[{...emitter,valid:false}]]){
+  f.sources=sources;
+  assert.throws(()=>new VisualState().ingest(envelope(f,null),0),/live vehicle voices/i);
+ }
+ f.sources=[emitter];
+ f.paths=[]; // The producer may omit illustrated paths to stay within its wire budget.
+ assert.equal(new VisualState().ingest(envelope(f,null),0),true);
+});
+
+test('viewer rejects malformed live voice attribution and accepts the private historical shape',()=>{
+ for(const bad of [Array.from({length:6},(_,slot)=>liveVoice(slot)),[liveVoice(),liveVoice()],
+  [{...liveVoice(),exhaust:'stock:slot1:exhaust'}],[{...liveVoice(),appliedRoles:['engine','engine']}],
+  [{...liveVoice(),appliedRoles:['native']}],[{...liveVoice(),renderGeneration:0}],
+  [{...liveVoice(),operatingPoint:Infinity}],[{...liveVoice(),heardByPlayer:true}]]){
+  const f=frame();f.liveVehicleVoices=bad;assert.throws(()=>new VisualState().ingest(envelope(f,null),0),/live vehicle voices/i);
+ }
+ const old=frame();old.renderedVoices=[{vehicle:'ADDER',model:0xb779a091,context:'player',observedGeneration:1,voice:'Bati development',
+  operatingPoint:.1,engine:'stock:slot0:engine',exhaust:'stock:slot0:exhaust'}];
+ assert.equal(new VisualState().ingest(envelope(old,null,'replay'),0),true);
+});
 test('conditional listener-only renderer stays distinct from observed geometry and expires with stale telemetry',()=>{
  const s=new VisualState(),f=frame();f.geometryGeneration=null;f.geometryTimeMs=null;
  f.readiness={rendererReadyForOwnedEmission:true,genuineGeometryPresent:false,reflectionsActive:false,mode:'listener-only-conditional-direct',visibilityAssumption:'unobserved-space-assumed-clear'};
@@ -63,6 +133,19 @@ test('passive duplicate frames never renew age; invalid/paused and absent observ
   const p=new PassiveState(),s=new VisualState();p.ingest(passiveFrame(),0,{wallNow:1000});assert.equal(p.ingest(passiveFrame(),499,{wallNow:1499}),false);assert.equal(p.health(501).state,'stale');
   const paused=passiveFrame(2);paused.listener.valid=false;paused.listener.reason='paused';p.ingest(paused,502,{wallNow:1502});assert.equal(p.health(502).state,'invalid');assert.match(p.health(502).message,/paused/);assert.equal(presentation(s,p,502,false).frame,null);
   p.ingest(null,503);assert.equal(presentation(s,p,503,false).kind,'waiting');
+});
+test('view expires each nearby marker from its original passive acquisition',()=>{
+ const p=new PassiveState(),s=new VisualState(),f=passiveFrame();
+ const earlier={model:1,position:[101,200,3],playerDriver:false,offsetMs:-20};
+ const later={model:2,position:[102,200,3],playerDriver:true,offsetMs:10};
+ f.nearbyVehicles=[earlier,later];
+ p.ingest(f,10,{wallNow:1010,requestElapsedMs:5});
+ assert.deepEqual(presentation(s,p,20,false).nearbyVehicles,[earlier,later]);
+ assert.deepEqual(presentation(s,p,475,false).nearbyVehicles,[earlier,later]);
+ assert.deepEqual(presentation(s,p,476,false).nearbyVehicles,[later]);
+ assert.deepEqual(presentation(s,p,496,false).nearbyVehicles,[]);
+ s.ingest(envelope(),20);
+ assert.equal(presentation(s,p,21,true).nearbyVehicles,undefined);
 });
 test('passive stream or session changes reanchor coordinates without altering an acoustic worker identity',()=>{
   const p=new PassiveState(),s=new VisualState();s.ingest(envelope(),0);p.ingest(passiveFrame(90),0,{wallNow:1000});const before=presentation(s,p,600,false).coordinateKey;

@@ -1,5 +1,6 @@
-// A separate, read-only native camera lease. Never a solver frame or recording clock.
-export const PASSIVE_LEASE_MS=500;
+// A separate, read-only native observation lease. Never a solver frame or recording clock.
+import {PASSIVE_LEASE_MS,freshNearbyVehicles,validNearbyVehicles} from './ui/passive-vehicles.mjs';
+export {PASSIVE_LEASE_MS};
 function validInteriorReadback(sample,vector){
   if(!sample||Object.keys(sample).length!==6||!['outcome','proxy','ready','archetype','origin','offsetMs'].every(k=>Object.hasOwn(sample,k)))return false;
   const {outcome,proxy,ready,archetype,origin,offsetMs}=sample;
@@ -17,9 +18,11 @@ export class PassiveListener {
     const id=v=>typeof v==='string'&&/^[a-f0-9]{32}$/.test(v);
     const fields=['schemaVersion','kind','streamId','sessionId','sequence','observedAtUnixMs','sampleAgeMs','coordinateSpace','units','listener'];
     if(this.viewOnlyMap)fields.push('interiorReadback');
+    else fields.push('nearbyVehicles');
     if(!f||Object.keys(f).some(k=>!fields.includes(k))||!f.listener||Object.keys(f.listener).some(k=>!['position','forward','up','velocity','valid','reason','generation'].includes(k)))return fail('invalid-fields');
     if(!f||f.schemaVersion!==1||f.kind!=='passive-listener'||!id(f.streamId)||!id(f.sessionId)||!Number.isSafeInteger(f.sequence)||f.sequence<0||!Number.isSafeInteger(f.observedAtUnixMs)||!Number.isFinite(f.sampleAgeMs)||f.sampleAgeMs<0||f.coordinateSpace!=='gta-native-unscaled'||f.units!=='native-unverified'||!f.listener||typeof f.listener.valid!=='boolean'||!vector(f.listener.position)||!vector(f.listener.forward)||!vector(f.listener.up)||f.listener.velocity!==null&&!vector(f.listener.velocity)||!Number.isSafeInteger(f.listener.generation)||f.listener.generation<1||typeof f.listener.reason!=='string'||f.listener.reason.length>64)return fail('invalid');
     if(this.viewOnlyMap&&f.listener.valid&&!validInteriorReadback(f.interiorReadback,vector))return fail('invalid-interior-readback');
+    if(Object.hasOwn(f,'nearbyVehicles')&&!validNearbyVehicles(f.nearbyVehicles))return fail('invalid-nearby-vehicles');
     // Monotonic sample age and original UTC must both qualify; reception never renews a sample.
     const age=this.now()-f.observedAtUnixMs;
     if(age< -2||age>PASSIVE_LEASE_MS||f.sampleAgeMs>PASSIVE_LEASE_MS)return fail('stale-or-future');
@@ -45,6 +48,12 @@ export class PassiveListener {
     return {accepted:true};
   }
   age(){return this.frame?this.initialAge+Math.max(0,this.now()-this.receivedAt):null;}
-  snapshot(){return this.frame?{...this.frame,ageMs:this.age(),...(this.viewOnlyMap?{contextRevision:this.contextRevision}:{})}:null;}
+  snapshot(){
+    if(!this.frame)return null;
+    const frame={...this.frame,ageMs:this.age()};
+    if(this.viewOnlyMap)frame.contextRevision=this.contextRevision;
+    if(frame.nearbyVehicles)frame.nearbyVehicles=freshNearbyVehicles(frame.nearbyVehicles,frame.ageMs,frame.listener.valid);
+    return frame;
+  }
   status(){return {available:!!this.frame&&this.frame.listener.valid&&this.age()<=PASSIVE_LEASE_MS,ageMs:this.age(),receivedAt:this.receivedAt||null,accepted:this.accepted,dropped:this.dropped,sessionChanges:this.sessionChanges,identityViolations:this.identityViolations,streamId:this.frame?.streamId??null,sessionId:this.frame?.sessionId??null};}
 }

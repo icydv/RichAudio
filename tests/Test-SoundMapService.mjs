@@ -13,6 +13,34 @@ import {SoundMapClient,readServiceConfiguration} from '../tools/soundmap/produce
 const fixture=()=>({frame:{schemaVersion:1,sessionId:'synthetic-test',sequence:1,audioFrame:512,producedAtUnixMs:1000,arrivalTimeSeconds:.0106667,observationTimeSeconds:.001,geometryTimeMs:100,geometryGeneration:'g1',paths:[{id:'actual-solver-path',status:'selected',vertices:[[0,0,0],[1,0,0]],delay:.003}],sources:[],listener:{position:[1,0,0]},settings:{quality:'balanced'}},geometry:{schemaVersion:1,generation:'g1',sessionId:'synthetic-test',surfaces:[],validUntil:123,clockDomain:'publisher-monotonic-ms'}});
 const temp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'RichAudioSoundMap-'));
 
+test('authenticated telemetry validates generic vehicle voices before replacing its accepted frame',async()=>{
+ const root=temp(),service=await startSoundMap({root,port:0});
+ const request=async(route,payload,authenticated=true)=>fetch(service.descriptor.url+route,{method:payload===undefined?'GET':'POST',
+  headers:{'Content-Type':'application/json',...(authenticated?{'X-RichAudio-Token':service.descriptor.token}:{})},body:payload===undefined?undefined:JSON.stringify(payload)});
+ const slot={vehicle:'shvdne-8',model:0xf1234567,context:'npc',observedGeneration:3,renderGeneration:7,
+  operatingPoint:.2,voice:'Vehicle bank',engine:'stock:slot0:engine',exhaust:'stock:slot0:exhaust',appliedRoles:['engine','exhaust']};
+ try{
+  const packet=fixture();packet.frame.liveVehicleVoices=[slot];
+  const sources=[slot.engine,slot.exhaust].map(id=>({id,valid:true,generation:2*2**32+7,position:[2,0,0]}));
+  packet.frame.sources=sources;
+  packet.frame.paths=[];
+  assert.equal((await request('/api/telemetry',packet,false)).status,403);
+  assert.equal((await request('/api/telemetry',packet)).status,200);
+  packet.frame.sequence++;
+  for(const unboundSources of [[],[sources[0],{...sources[1],generation:2*2**32+6}]]){
+   packet.frame.sources=unboundSources;
+   assert.equal((await request('/api/telemetry',packet)).status,400);
+  }
+  packet.frame.sources=sources;
+  packet.frame.liveVehicleVoices=[slot,{...slot,vehicle:'shvdne-11'}];
+  assert.equal((await request('/api/telemetry',packet)).status,400);
+  const accepted=await (await request('/api/frame')).json();
+  assert.equal(accepted.frame.sequence,1);
+  assert.deepEqual(accepted.frame.liveVehicleVoices,[slot]);
+  assert.equal(accepted.passive,null);
+ }finally{await service.close();clean(root);}
+});
+
 test('served browser model evaluates against the exact single core wire contract without filesystem routes',async()=>{
  const root=temp(),service=await startSoundMap({root,port:0});let child;
  try{
@@ -24,7 +52,7 @@ test('served browser model evaluates against the exact single core wire contract
    const timeout=setTimeout(()=>{child.kill();reject(Error('Bounded browser module test timed out'));},8000);
    child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.once('error',error=>{clearTimeout(timeout);reject(error);});child.once('exit',code=>{clearTimeout(timeout);try{assert.equal(code,0,stderr);assert.ok(stdout.length<8192&&stderr.length<8192);resolve(JSON.parse(stdout));}catch(error){reject(error);}});
   });
-  assert.equal(result.browserModulesEvaluated,true);assert.deepEqual(result.requests,['/model.mjs','/wire-limits.mjs']);assert.equal(result.nodeGlobalsProvided,false);
+  assert.equal(result.browserModulesEvaluated,true);assert.deepEqual(result.requests,['/model.mjs','/passive-vehicles.mjs','/wire-limits.mjs']);assert.equal(result.nodeGlobalsProvided,false);
  }finally{if(child&&child.exitCode===null)child.kill();await service.close();clean(root);}
 });
 test('recording manifest and timeline retain conditional-clear assumption and actual geometry transition',()=>{

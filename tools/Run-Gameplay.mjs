@@ -14,8 +14,10 @@ import {encodeVehicleRa07} from '../src/acoustics/vehicle/pipeline.mjs';
 import {observationCoordinates,observedAcousticScene} from '../src/acoustics/engine/observed-geometry.mjs';
 import {vehicleDistanceSceneOptions} from '../src/acoustics/vehicle/distance-presentation.mjs';
 import {SoundMapTelemetry,installedSoundMapGeometryState01} from '../src/acoustics/streaming/soundmap-telemetry.mjs';import {SoundMapClient} from './soundmap/producer-client.mjs';
+import {collectLiveVehicleVoices} from './soundmap/live-vehicle-voices.mjs';
 import {InstalledSceneService01} from '../src/acoustics/world/installed-scene-service01.mjs';
 import {installedStaticSceneMetadata01} from '../src/acoustics/world/installed-static-scene01.mjs';
+import {readWorldPreparationCache01} from '../src/acoustics/world/world-preparation-cache01.mjs';
 import {normalQualification01,openNormalQualificationEvidence01} from '../src/acoustics/world/normal-qualification01.mjs';
 import {ClockedFleetEvidence02} from '../src/acoustics/vehicle/clocked-fleet-evidence02.mjs';
 import {enableStockGrainTiming04} from '../src/acoustics/vehicle/stock-grain.mjs';
@@ -75,20 +77,33 @@ async function warmNormalControl01(){
  const fixture=new StockGameplay({registry:fixtureRegistry,profiles:privatePowertrain?profiles:undefined,session,now:()=>now,
   latencyProfile:latencyProfile.id,continuityPolicy,latencyDiagnostics:true,vehicleSourcePolicy:config.vehicleSourcePolicy,privatePowertrain});
  fixture.setSettings({...fixture.settings,acceleration:'cpu'});
- // Run the finite solver and stereo path mixer before the first real workset
- // arrives. Only this throwaway engine sees the authored passage.
- if(fleet||config.powertrainWorld){
-  const scene=authoredFleetPassage();
-  prepareBatchVisibility(scene.tile);
-  fixture.pipeline.replaceScene(scene);
-  fixture.sceneExpiry=scene.tile.validUntil;
-  fixture.geometryAnchor={at:0,observationMs:0};
- }
  const blocks=fleet?48:privatePowertrain?64:24;
- let maximumReflectedPaths=0,highestReflectionOrder=0;
+ let silentBlocks=0,maximumReflectedPaths=0,highestReflectionOrder=0;
  try{
+  if(!privatePowertrain){
+   // Exercise the ordinary no-observation startup path before the host
+   // accepts credits. This engine and its encoded packets are disposable.
+   fixture.captureCompleteRenderStages01=qualification!==null||clockedEvidence!==null||
+    config.outputSink==='environment-observation'&&process.env.RICHAUDIO_DISCARD_DELIVERY_TRACE01==='1';
+   if(clockedEvidence)fixture.pipeline.clockedStages={};
+   const scratch=Buffer.alloc(4112);
+   for(;silentBlocks<2;silentBlocks++){
+    now=silentBlocks*512/48;
+    encodeVehicleRa07(...await fixture.render(),silentBlocks,scratch);
+    if(scratch.subarray(16).some(byte=>byte!==0))throw Error('Unexpected PCM in no-observation startup warmup');
+   }
+  }
+  // Run the finite solver and stereo path mixer before the first real
+  // workset arrives. Only this throwaway engine sees the authored passage.
+  if(fleet||config.powertrainWorld){
+   const scene=authoredFleetPassage();
+   prepareBatchVisibility(scene.tile);
+   fixture.pipeline.replaceScene(scene);
+   fixture.sceneExpiry=scene.tile.validUntil;
+   fixture.geometryAnchor={at:0,observationMs:0};
+  }
   for(let i=0;i<blocks;i++){
-   now=i*512/48;
+   now=(i+silentBlocks)*512/48;
    if(i%4===0){
     const observationTicks=Math.round(now*10000);
     fixture.accept({version:1,session,listener:{version:1,session,sequence:i,generation:1,observationTicks,
@@ -110,7 +125,7 @@ async function warmNormalControl01(){
    for(const p of paths)highestReflectionOrder=Math.max(highestReflectionOrder,p.order);
    if(fleet&&i%8===7)await new Promise(resolve=>setImmediate(resolve));
   }
-  return {authoredBlocks:blocks,authoredSourceBlocks:fixture.stageCounters.sourcePlaybackBlocks,maximumReflectedPaths,highestReflectionOrder,
+  return {authoredBlocks:blocks,silentBlocks,authoredSourceBlocks:fixture.stageCounters.sourcePlaybackBlocks,maximumReflectedPaths,highestReflectionOrder,
    actualSourceFramesAdvanced:0,pcmQueueFramesAdded:0,milliseconds:performance.now()-began};
  }finally{await fixture.close();}
 }
@@ -189,6 +204,7 @@ function passageLevelProbe(){
 clockedEvidence?.ready({...(npcBlockReady?{npcBlockReady}:{}),milliseconds:performance.now()-startupBegan,startupVoices,...sourceStartupPreparation10,sourceResamplingPreparation,normalControlWarmup,startupDevice});
 engine.pipeline.simulation.captureInstalledPaths01=config.acousticPathEvidence01===true;
 let credits=0,busy=false,stopped=false,sequence=0,pendingSnapshot=null,pendingSettings=null,pendingGeometry=null,clock=null,lastFrame=null,latestGeometryRevision=0,latencyRows=0,latencyRowsOmitted=0;
+let appliedSettings=null;
 const traceDelivery=(privatePowertrain||config.outputSink==='environment-observation')&&process.env.RICHAUDIO_DISCARD_DELIVERY_TRACE01==='1';
 engine.captureCompleteRenderStages01=qualification!==null||traceDelivery||clockedEvidence!==null;
 if(clockedEvidence)engine.pipeline.clockedStages={};
@@ -206,6 +222,10 @@ const soundMapRequired01=()=>(viewer&&(!privatePowertrain||privateMapAvailable))
 const soundMapDemandStatus01=()=>({viewer,recordingRequested:soundMapRecordingRequest01,backgroundRequested:soundMapBackgroundRequest01,required:soundMapRequired01(),geometry:soundMapRequired01()?installedSoundMapGeometryState01(engine.pipeline.simulation.scene):'not-requested',recordingStartedByProducer:false});
 const evidence=qualification?openNormalQualificationEvidence01(root,session,error=>{process.exitCode=1;setImmediate(()=>finish(error));}):null;
 let latestSceneDecision01=null,latestPreparedScene01=null;
+const mapObservation=config.worldPreparationObservation===true;
+let appliedMap=null,startMapScene=null,retiringMapScene=null,mapProof=null,mapLookup=null,mapWorkerClosureUnknown=false;
+const mapDigest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+const sameAppliedWindow=(a,b)=>a&&b&&a.requestId===b.requestId&&a.bindingEpoch===b.bindingEpoch&&a.generation===b.generation;
 engine.onInstalledSceneDiagnostic01=record=>{
  evidence?.record({type:'consumer-scene-decision',...record});
  if(record.requestId===latestPreparedScene01?.requestId)latestSceneDecision01={requestId:record.requestId,reason:record.reason};
@@ -233,9 +253,10 @@ if(!config.demoProfile&&config.acousticWorld!==false){
  const worldInside=relative=>{if(typeof relative!=='string'||path.isAbsolute(relative))throw Error('relative installed cache metadata path');const p=path.resolve(privateCacheRoot,relative);if(!p.startsWith(privateCacheRoot+path.sep))throw Error('installed cache metadata escaped');return p;};
  // Match the bounded query's maximum resource count so a repeated dense
  // workset can warm instead of evicting its own sources on every scan.
- const worldConfig={manifestPath:worldInside(c.manifestPath??worldRoot+'/geometry/manifest.json'),catalogPath:worldInside(c.catalogPath??worldRoot+'/resolved/resolved-catalog.json'),expectedGameSHA256:config.gameSha256,
+ const standardWorldConfig=()=>({manifestPath:worldInside(c.manifestPath??worldRoot+'/geometry/manifest.json'),catalogPath:worldInside(c.catalogPath??worldRoot+'/resolved/resolved-catalog.json'),expectedGameSHA256:config.gameSha256,
   ...retained,
-  ...(c.catalogSHA256?{expectedCatalogSHA256:c.catalogSHA256}:{}),...(derivedCacheRoot?{privateRoot:derivedCacheRoot}:{}),...(!qualification&&(c.initialObservationPath!==undefined||c.privateCacheRoot===undefined)?{initialObservationPath:worldInside(c.initialObservationPath??worldRoot+'/geometry/initial-observation01.json')}:{ }),maximumResidentResources:16};
+  ...(c.catalogSHA256?{expectedCatalogSHA256:c.catalogSHA256}:{}),...(derivedCacheRoot?{privateRoot:derivedCacheRoot}:{}),...(!qualification&&(c.initialObservationPath!==undefined||c.privateCacheRoot===undefined)?{initialObservationPath:worldInside(c.initialObservationPath??worldRoot+'/geometry/initial-observation01.json')}:{ }),maximumResidentResources:16});
+ const startReader=worldConfig=>{
  installedScenes=new InstalledSceneService01({config:worldConfig,session,includeStatusHistory:false,onStatus:s=>{
   worldStatus={stage:s.stage,installedWorldVerified:false,genuineResourceVerified:s.genuineResourceVerified===true,preparation:s.preparation??{completedEligibleTiles:0,eligibleTiles:0,totalTiles:0},
    reason:s.reason??s.failure??s.worker?.failure??null,residentResources:s.residentResources??0,resourceLoads:s.resourceLoads??0,controller:s.worker??s.controller??null,coverageStates:s.coverageStates??null,initialPreparationPriority:s.initialPreparationPriority??null,localReadiness:s.localReadiness??null,cacheTimings:s.cacheTimings??null};
@@ -260,6 +281,39 @@ if(!config.demoProfile&&config.acousticWorld!==false){
   engine.queueInstalledStaticScene01(scene,receipt);
  }});
  engine.bindInstalledSceneService01(installedScenes);
+ };
+ if(mapObservation)startMapScene=(proof,workspace)=>{
+  startReader({...workspace,expectedGameSHA256:config.gameSha256,expectedManifestSHA256:proof.manifest,
+   expectedCatalogSHA256:proof.catalogue,maximumResidentResources:16});
+ };
+ else startReader(standardWorldConfig());
+}
+function updateMapPreparationProof(frame){
+ if(!startMapScene||mapWorkerClosureUnknown)return;
+ const {worldPreparationStartedUtc:epoch,worldPreparationManifestSha256:manifest,
+  worldPreparationCatalogueSha256:catalogue,worldPreparationRevision:revision}=frame;
+ const valid=epoch&&mapDigest(manifest)&&mapDigest(catalogue)&&Number.isSafeInteger(revision)&&revision>0;
+ const same=valid&&mapProof?.revision===revision&&mapProof.epoch===epoch&&mapProof.manifest===manifest&&mapProof.catalogue===catalogue;
+ if(!same&&installedScenes){
+  const previous=installedScenes;
+  engine.detachInstalledSceneService01(previous,'map-preparation-proof-changed');
+  installedScenes=null;
+  retiringMapScene=previous.close().then(result=>{
+   mapWorkerClosureUnknown=!result.workerJoined;
+  },()=>{mapWorkerClosureUnknown=true;}).finally(()=>{retiringMapScene=null;});
+ }
+ if(!same)mapProof=valid?{epoch,manifest,catalogue,revision}:null;
+ if(!mapProof||installedScenes||retiringMapScene||mapLookup?.pending)return;
+ if(mapLookup?.proof!==mapProof){
+  const lookup={proof:mapProof,pending:true,workspace:null};
+  mapLookup=lookup;
+  void readWorldPreparationCache01(root,config).then(workspace=>{
+   lookup.workspace=workspace;
+   if(!workspace&&lookup.proof===mapProof)worldStatus.reason='map-workspace-not-configured';
+  },()=>{if(lookup.proof===mapProof)worldStatus.reason='map-workspace-binding-unverified';}).finally(()=>{lookup.pending=false;});
+  return;
+ }
+ if(mapLookup.workspace)startMapScene(mapProof,mapLookup.workspace);
 }
 let measurementReady=null,readinessStreak=null;
 function checkMeasurementReadiness(d){
@@ -285,6 +339,8 @@ function checkMeasurementReadiness(d){
 }
 function status(){const d=engine.diagnostics(),b=d.pipeline.backend,q=d.quality,readiness=d.environmentalReadiness01;
  checkMeasurementReadiness(d);
+ const mapRemainingMs=appliedMap&&sameAppliedWindow(readiness.active,appliedMap.active)&&!stopped?
+  Math.floor(appliedMap.expiresAt-performance.now()):0;
  const taggedVehicle=config.powertrainWorld?engine.slots.find(slot=>slot.source)?.vehicle:null;
  const currentTaggedPaths=taggedPowertrainPaths&&taggedVehicle&&taggedPowertrainPaths.vehicleId===taggedVehicle.id&&
   taggedPowertrainPaths.vehicleGeneration===taggedVehicle.generation&&taggedPowertrainPaths.revision===taggedVehicle.powertrainRevision&&
@@ -301,6 +357,8 @@ function status(){const d=engine.diagnostics(),b=d.pipeline.backend,q=d.quality,
  }
  try{if(soundMapRequired01()&&(!viewerClient||viewerClient.closed)&&fs.existsSync(descriptor))viewerClient=new SoundMapClient(descriptor);if(!soundMapRequired01()&&viewerClient){viewerClient.close().catch(()=>{});viewerClient=null;}}catch{}
  log({type:'gameplay-status',status:{featureProfile:'STREET-01-main',requestedQuality:q.requestedQuality,activeQuality:q.activeQuality,pathBudget:engine.pipeline.renderer.maxPathsPerSource,
+  ...(appliedSettings?{appliedSettings}:{}),
+  ...(mapRemainingMs>0?{appliedMap:{...appliedMap.receipt,validUntilUnixMs:Date.now()+mapRemainingMs}}:{}),
   requestedAcceleration:b.requestedAcceleration,activeAcceleration:b.activeAcceleration,gpuDevice:b.gpuDevice,gpuCapability:b.gpuResultsApplied>0?'hardware-directcompute':'unestablished',gpuResultsApplied:b.gpuResultsApplied??b.totals?.gpuResultsApplied??0,
   droppedResults:b.droppedResults??b.totals?.droppedResults??0,qualityDeadlineMisses:d.deadlineMisses,activeSources:d.active,activeVehicles:d.active,activeEmitters:d.active*2+(d.airflow?.exteriorSources??0),sourceBudget:d.activeLimit,
   integrationMode:d.mode,nativeReplacement:false,continuityPolicy,geometryMode:d.geometry,processingMaximumMs:d.maximumProcessingMs,
@@ -339,14 +397,15 @@ function finish(error,reason=error?'producer-fault':'graceful-stop'){if(stopped)
  catch(e){log({type:'clocked-map-close-failed',reason:e.message});process.exitCode=1;}
  try{if(world){const r=await world.close();log({type:'installed-world-worker-closed',stopAt,...r});if(!r.workerJoined)process.exitCode=1;}}
  catch(e){log({type:'installed-world-worker-close-failed',stopAt,reason:e.message});process.exitCode=1;}
- finally{evidence?.close();try{clockedEvidence?.close(reason,error);}catch(e){process.exitCode=1;log({type:'gameplay-error',code:e.message});}}})();
+ finally{if(retiringMapScene)await retiringMapScene;if(mapWorkerClosureUnknown)process.exitCode=1;evidence?.close();try{clockedEvidence?.close(reason,error);}catch(e){process.exitCode=1;log({type:'gameplay-error',code:e.message});}}})();
 }
 async function pump(){if(busy||stopped||credits<=0)return;busy=true;
  try{
   const startedAt=clockedEvidence?performance.now():0;
   clockedEvidence?.begin(startedAt);
   if(traceDelivery)delivery('b',sequence,performance.now());
-  if(pendingSettings){const settings=pendingSettings;pendingSettings=null;engine.setSettings(settings);}
+  const settings=pendingSettings;
+  if(settings){pendingSettings=null;engine.setSettings(settings.preferences);}
   if(pendingSnapshot){const m=pendingSnapshot;pendingSnapshot=null;const now=performance.now(),s=m.frame.listener;
    if(!clock)clock={ticks:s.observationTicks+m.ageMs*s.clockFrequency/1000,at:now,frequency:s.clockFrequency};
    if(s.clockFrequency!==clock.frequency)throw Error('producer observation clock changed');
@@ -354,6 +413,7 @@ async function pump(){if(busy||stopped||credits<=0)return;busy=true;
    const remaining=m.validForMs===undefined?null:m.validForMs-(now-m.receivedAt);
    if(age<=250&&(remaining===null||remaining>0)){
     const proofEpoch=qualification?qualification.acceptLaunch(m.frame.worldPreparationStartedUtc):m.frame.worldPreparationStartedUtc;
+    if(mapObservation)updateMapPreparationProof(m.frame);
     // The older observation actually selected by interpolation identifies this PCM.
     if(config.powertrainVoice&&m.frame.vehicles.length===1){
      m.frame.vehicles[0].powertrainSequence=s.sequence;
@@ -383,6 +443,7 @@ async function pump(){if(busy||stopped||credits<=0)return;busy=true;
     (sequence%16!==0||clockedMap.busy||clockedMap.full);
   const probe=config.powertrainWorld&&sequence%32===0?passageLevelProbe():null;
   if(probe)engine.pipeline.renderer.pcmWitness=probe;
+  const controlBefore=mapObservation?engine.pipeline.lastControl:null;
   let channels;
   try{channels=await engine.render();}
   finally{if(probe)engine.pipeline.renderer.pcmWitness=null;}
@@ -396,6 +457,9 @@ async function pump(){if(busy||stopped||credits<=0)return;busy=true;
   if(powertrainVoiceEvidence&&engine.stageCounters.sourcePlaybackBlocks>playbackBefore)powertrainVoiceEvidence.render(engine,channels);
   const beforeFraming=clockedEvidence?performance.now():0;
   credits--;encodeVehicleRa07(...channels,sequence,packet);sequence=(sequence+1)>>>0;
+  // This route computes real paths but has no audio delivery contract.
+  // Gain smoothing and retained renderer history must never escape its sink.
+  if(mapObservation)packet.fill(0,16);
   if(config.powertrainVoice&&engine.stageCounters.sourcePlaybackBlocks>playbackBefore){
    const vehicle=engine.slots.find(slot=>slot.source)?.vehicle,used=vehicle?.powertrainSequence;
    if(!Number.isInteger(used)||used<0||used>=0xffffffff)throw Error('powertrain PCM missing source observation');
@@ -421,7 +485,29 @@ async function pump(){if(busy||stopped||credits<=0)return;busy=true;
   const outputSequence=(sequence-1)>>>0;
   const outputAt=traceDelivery?performance.now():0;
   if(traceDelivery)delivery('w',outputSequence,outputAt,0,engine.lastCompleteRenderMs);
+  const mapActive=mapObservation&&installedScenes?.readinessSnapshot01().active;
+  const mapScene=mapActive&&engine.staticSceneBinding;
+  const mapControl=mapScene&&engine.pipeline.lastControl;
+  const mapListener=mapControl&&engine.sample?.state;
   await new Promise((resolve,reject)=>process.stdout.write(packet,e=>e?reject(e):resolve()));
+  if(mapObservation){
+   appliedMap=null;
+   const at=performance.now();
+   if(!stopped&&mapControl&&mapControl!==controlBefore&&mapScene===engine.staticSceneBinding&&mapProof&&
+      mapListener?.valid&&!mapListener.paused&&mapListener.generation===mapActive.generation&&
+      lastFrame?.frame.listener.valid&&!lastFrame.frame.listener.paused&&lastFrame.age+at-lastFrame.at<=250&&
+      (lastFrame.validUntil===null||at<lastFrame.validUntil)&&
+      sameAppliedWindow(mapActive,installedScenes.readinessSnapshot01().active)&&mapScene.activeSurfaces>0&&
+      mapScene.sourceCatalogueSHA256===mapActive.catalogSHA256&&engine.settings.enabled===false&&engine.settings.volume===0){
+    const expiresAt=Math.min(mapActive.expiresAt,lastFrame.at+250-lastFrame.age,lastFrame.validUntil??Infinity);
+    appliedMap={active:mapActive,expiresAt,receipt:{session,epoch:installedScenes.validationEpochUtc01,
+     catalogueSha256:mapActive.catalogSHA256,manifestSha256:mapProof.manifest,preparationRevision:mapProof.revision,
+     requestId:mapActive.requestId,generation:mapActive.generation,
+     blockSequence:outputSequence,activeSurfaces:mapScene.activeSurfaces,reflectionPaths:mapControl.paths.filter(p=>p.order>0).length,
+     mountedWorldVerified:false}};
+   }
+  }
+  if(settings&&!stopped)appliedSettings=settings.revision===null?null:{session,revision:settings.revision,blockSequence:outputSequence};
   clockedEvidence?.delivered(performance.now());
   if(clockedMap)clockedMap.offer(engine,outputSequence,packet);
   if(traceDelivery)delivery('d',outputSequence,performance.now(),outputAt);
@@ -452,7 +538,9 @@ async function pump(){if(busy||stopped||credits<=0)return;busy=true;
     voice:'Bati development',operatingPoint:slot.vehicle.operatingPoint,
     engine:'stock:slot'+slot.index+':engine',exhaust:'stock:slot'+slot.index+':exhaust',
    })):undefined;
-   viewerClient.offer({...frame,worldContext01,renderedVoices},visual.soundMapGeometry);
+   const liveVehicleVoices=!config.powertrainWorld&&frame.audioFrame===outputSequence*512?
+    collectLiveVehicleVoices(engine,frame.audioFrame):undefined;
+   viewerClient.offer({...frame,worldContext01,renderedVoices,liveVehicleVoices},visual.soundMapGeometry);
   }catch{}
   if(engine.lastTiming){
    // The host's existing bounded diagnostic writer receives this on its stderr
@@ -480,7 +568,13 @@ input.on('line',line=>{try{if(line.length>131072)throw Error('producer command s
   clockedEvidence?.credit(m.blocks,performance.now());
   if(traceDelivery&&Number.isSafeInteger(m.deliveryId))delivery('c',m.deliveryId,performance.now());
  }
- else if(m.type==='settings'){const previousDemand01=(viewer?1:0)|(soundMapRecordingRequest01?2:0)|(soundMapBackgroundRequest01?4:0);for(const key of ['soundMapVisible','soundMapRecording','soundMapBackgroundTelemetry'])if(m[key]!==undefined&&typeof m[key]!=='boolean')throw Error('Boolean SoundMap demand required');pendingSettings={quality:m.quality,acceleration:m.acceleration,enabled:m.enabled,volume:m.volume,reflections:m.reflections,mode:m.mode,airflowEnabled:m.airflowEnabled,airflowLevel:m.airflowLevel};if(m.soundMapVisible!==undefined)viewer=m.soundMapVisible;if(m.soundMapRecording!==undefined)soundMapRecordingRequest01=m.soundMapRecording;if(m.soundMapBackgroundTelemetry!==undefined)soundMapBackgroundRequest01=m.soundMapBackgroundTelemetry;engine.telemetry.enabled=soundMapRequired01();engine.updateInstalledConsumerWorkload01();if(previousDemand01!==((viewer?1:0)|(soundMapRecordingRequest01?2:0)|(soundMapBackgroundRequest01?4:0))&&process.stderr.writableLength<16384)log({type:'soundmap-demand-changed',...soundMapDemandStatus01()});}
+ else if(m.type==='settings'){
+  if(m.revision!==undefined&&(!Number.isSafeInteger(m.revision)||m.revision<1))throw Error('Invalid gameplay settings revision');
+  const previousDemand01=(viewer?1:0)|(soundMapRecordingRequest01?2:0)|(soundMapBackgroundRequest01?4:0);for(const key of ['soundMapVisible','soundMapRecording','soundMapBackgroundTelemetry'])if(m[key]!==undefined&&typeof m[key]!=='boolean')throw Error('Boolean SoundMap demand required');
+  pendingSettings={revision:m.revision??null,preferences:{quality:m.quality,acceleration:m.acceleration,enabled:m.enabled,volume:m.volume,
+   reflections:m.reflections,mode:m.mode,airflowEnabled:m.airflowEnabled,airflowLevel:m.airflowLevel}};
+  if(m.soundMapVisible!==undefined)viewer=m.soundMapVisible;if(m.soundMapRecording!==undefined)soundMapRecordingRequest01=m.soundMapRecording;if(m.soundMapBackgroundTelemetry!==undefined)soundMapBackgroundRequest01=m.soundMapBackgroundTelemetry;engine.telemetry.enabled=soundMapRequired01();engine.updateInstalledConsumerWorkload01();if(previousDemand01!==((viewer?1:0)|(soundMapRecordingRequest01?2:0)|(soundMapBackgroundRequest01?4:0))&&process.stderr.writableLength<16384)log({type:'soundmap-demand-changed',...soundMapDemandStatus01()});
+ }
  else if(m.type==='snapshot'){if(!Array.isArray(m.frame?.vehicles)||m.frame.vehicles.length>engine.vehicleLimit||!fleet&&m.frame.vehicles.some(v=>v.valid&&!allowed.has(v.model+':'+v.context))||m.validForMs!==undefined&&(!Number.isFinite(m.validForMs)||m.validForMs<=0||m.validForMs>252))throw Error('unprepared source identity or expiry');pendingSnapshot={...m,receivedAt:performance.now()};}
  else if(m.type==='geometry'){if(!qualification)pendingGeometry=m.value;}
  else if(m.type==='stop'){finish(null,'host-stop-command');return;}else throw Error('producer command');pump();

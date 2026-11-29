@@ -65,6 +65,9 @@ namespace RichAudio.Beacon.Transport {
   // The normal supervisor's immutable validation epoch. This is neither an
   // observation timestamp nor runtime map-activation evidence.
   [DataMember(Name="worldPreparationStartedUtc",EmitDefaultValue=false)]public string WorldPreparationStartedUtc;
+  [DataMember(Name="worldPreparationManifestSha256",EmitDefaultValue=false)]public string WorldPreparationManifestSha256;
+  [DataMember(Name="worldPreparationCatalogueSha256",EmitDefaultValue=false)]public string WorldPreparationCatalogueSha256;
+  [DataMember(Name="worldPreparationRevision",EmitDefaultValue=false)]public long WorldPreparationRevision;
   [DataMember(Name="cameraInterior01",EmitDefaultValue=false)]public GameplayInterior CameraInterior01;
   [DataMember(Name="cameraInteriorReadback",EmitDefaultValue=false)]public CameraInteriorReadback CameraInteriorReadback;
   // Used by the one-car developer host. Ordinary gameplay frames omit these.
@@ -83,6 +86,9 @@ namespace RichAudio.Beacon.Transport {
    Protocol.Check(f!=null&&f.Version==1&&f.Session==session,"gameplay session");Protocol.Validate(f.Listener);Protocol.Check(f.Listener.Session==session&&f.Vehicles!=null&&f.Vehicles.Length<=MaximumVehicles,"gameplay frame budget");
    Protocol.Check(f.ValidThroughTicks==0||f.ValidThroughTicks>=f.Listener.ObservationTicks&&(decimal)f.ValidThroughTicks-f.Listener.ObservationTicks<=Stopwatch.Frequency/4m,"gameplay original source expiry");
    if(f.WorldPreparationStartedUtc!=null){DateTimeOffset epoch;Protocol.Check(f.WorldPreparationStartedUtc.Length<=40&&f.WorldPreparationStartedUtc.EndsWith("Z",StringComparison.Ordinal)&&DateTimeOffset.TryParse(f.WorldPreparationStartedUtc,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.RoundtripKind,out epoch),"world preparation epoch");}
+   if(f.WorldPreparationManifestSha256!=null||f.WorldPreparationCatalogueSha256!=null||f.WorldPreparationRevision!=0)
+    Protocol.Check(f.WorldPreparationRevision>0&&f.WorldPreparationStartedUtc!=null&&PreparationDigest(f.WorldPreparationManifestSha256)&&
+     PreparationDigest(f.WorldPreparationCatalogueSha256),"exact map preparation artifacts");
    var interior=f.CameraInterior01;
    if(interior!=null){
     Protocol.Check(f.Listener.Valid&&!f.Listener.Paused&&f.WorldPreparationStartedUtc!=null&&interior.Proxy>0&&interior.Archetype!=0&&
@@ -118,6 +124,11 @@ namespace RichAudio.Beacon.Transport {
     double speed=Norm(v.Velocity),dot=0;for(int i=0;i<3;i++)dot+=v.Forward[i]*v.Up[i];Protocol.Check(speed<=100&&Math.Abs(Norm(v.Forward)-1)<1e-4&&Math.Abs(Norm(v.Up)-1)<1e-4&&Math.Abs(dot)<1e-4,"vehicle basis/speed");
    }
    }
+  }
+  static bool PreparationDigest(string value){
+   if(value==null||value.Length!=64)return false;
+   foreach(char c in value)if(!(c>='a'&&c<='f'||c>='0'&&c<='9'))return false;
+   return true;
   }
   static double Norm(double[] a){return Math.Sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]);}
   public static byte[] Encode(GameplayFrame f,string session){Validate(f,session);using(var m=new MemoryStream()){new DataContractJsonSerializer(typeof(GameplayFrame)).WriteObject(m,f);Protocol.Check(m.Length<=MaximumBytes,"gameplay packet size");return m.ToArray();}}

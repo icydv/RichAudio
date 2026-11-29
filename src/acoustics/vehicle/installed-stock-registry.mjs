@@ -1,49 +1,58 @@
 // Exact installed graph -> already verified PCM bank. No class/name fallback.
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
-import {isVerifiedStockBank,stockRoles,stockModes,StockVehicleSource} from './stock-source.mjs';
+import {isVerifiedStockBank,StockVehicleSource} from './stock-source.mjs';
 import {StockSourceDataPreparation10} from './stock-source-preparation10.mjs';
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const digest=s=>typeof s==='string'&&/^[a-f0-9]{64}$/i.test(s);
-const id=s=>{if(typeof s!=='string'||!/^(?:0x)?[a-f0-9]{8}$/i.test(s))throw Error('exact stream/model hash required');return parseInt(s.replace(/^0x/i,''),16);};
+const parseId=s=>typeof s==='string'&&/^(?:0x)?[a-f0-9]{8}$/i.test(s)?parseInt(s,16):null;
+const id=s=>{const value=parseId(s);if(value===null)throw Error('exact stream/model hash required');return value;};
 const route=s=>{if(typeof s!=='string'||!s)return null;return s.replaceAll('\\','/').toLowerCase();};
-const npcRoleSlots={engine_accel:0,exhaust_accel:1,engine_idle:4,exhaust_idle:5};
+const channelRoles=[['engine','accel'],['exhaust','accel'],['engine','decel'],['exhaust','decel'],['engine','idle'],['exhaust','idle']];
 const legacyNpcStreams={engine_idle:0x1d18b9a1,engine_accel:0x1f7402aa,exhaust_idle:0x179ddcaa,exhaust_accel:0x03ab9171};
+
 function bankSignature(bank,context='player'){
  if(!isVerifiedStockBank(bank)||!digest(bank.provenance?.awcSha256))throw Error('loaded, provenance-bound stock bank required');
  if((bank.audioContext??'player')!==context)throw Error('decoded bank context differs');
- const modes=context==='npc'?['idle','accel']:stockModes,seen=new Set();
- return stockRoles.flatMap(role=>modes.map(mode=>{
+ const archive=route(bank.provenance.archive),entry=route(bank.provenance.entry);
+ if(!archive||!entry)throw Error('decoded stock bank requires an archive and entry path');
+ const seen=new Set(),rows=[];
+ for(const [index,[role,mode]] of channelRoles.entries()){
+  if(context==='npc'&&mode==='decel')continue;
   const name=role+'_'+mode,records=bank.streams?.filter(s=>s.name===name),a=bank.layers[role][mode];
   if(records?.length!==1)throw Error('distinct required original stream identities required');
   const record=records[0],streamId=id(record.hash)&0x1fffffff;
+  if(!streamId||seen.has(streamId))throw Error('distinct nonzero stock stream required for each channel');
+  const asset=record.asset;
+  if(asset?.file!==a.file||!digest(asset.sha256)||asset.sha256.toLowerCase()!==a.sha256.toLowerCase())
+   throw Error('stock role must bind its exact original stream and PCM');
   if(context==='npc'){
    const legacy=record.graphChannelIndex===undefined&&streamId===legacyNpcStreams[name];
-   if(!route(bank.provenance.archive)||!streamId||seen.has(streamId)||(!legacy&&record.graphChannelIndex!==npcRoleSlots[name])||
-     record.asset?.file!==a.file||record.asset?.sha256?.toLowerCase()!==a.sha256.toLowerCase())throw Error('NPC role must bind its exact original stream and PCM');
-   seen.add(streamId);
+   if(!legacy&&record.graphChannelIndex!==index)throw Error('NPC role must bind its exact original graph channel');
   }
-  return [streamId,bank.provenance.awcSha256.toLowerCase(),route(bank.provenance.entry),a.frames,a.sampleRate,a.sourceFormat.codec,...(context==='npc'?[route(bank.provenance.archive),npcRoleSlots[name]]:[])].join('|');
- })).sort().join('\n');
+  seen.add(streamId);
+  rows.push([streamId,bank.provenance.awcSha256.toLowerCase(),archive,entry,a.frames,a.sampleRate,a.sourceFormat.codec]);
+ }
+ return JSON.stringify(rows);
 }
+
 function graphSignature(sound,context='player'){
- if(sound?.ParserType!=='Dat54GranularSound'||sound.ChannelLinks?.length!==6)return null;
+ if(sound?.ParserType!=='Dat54GranularSound'||!Array.isArray(sound.ChannelLinks)||sound.ChannelLinks.length!==channelRoles.length)return null;
  const seen=new Set(),rows=[];
  for(const [index,link] of sound.ChannelLinks.entries()){
-  if(context==='npc'){
-   if(link.Index!==index)return null;
-   if(index===2||index===3){
-    if(link.State!=='unused-channel'||id(link.FullRelStreamHash)!==0||id(link.MaskedAwcStreamId)!==0||link.CandidateCount!==0||link.Candidates?.length!==0||link.Stream!==null||link.AwcSHA256!==null)return null;
-    continue;
-   }
+  if(link?.Index!==index||!Array.isArray(link.Candidates))return null;
+  const fullId=parseId(link.FullRelStreamHash),streamId=parseId(link.MaskedAwcStreamId);
+  if(context==='npc'&&channelRoles[index][1]==='decel'){
+   if(link.State!=='unused-channel'||fullId!==0||streamId!==0||link.CandidateCount!==0||link.Candidates.length!==0||link.Stream!==null||link.AwcSHA256!==null)return null;
+   continue;
   }
-  if(link.State!=='verified-installed-container-and-stream'||link.CandidateCount!==1||link.Candidates?.length!==1||!digest(link.AwcSHA256)||!link.Stream)return null;
-  const key=id(link.MaskedAwcStreamId);
-  if((context==='npc'&&!key)||key!==(id(link.FullRelStreamHash)&0x1fffffff)||key!==id(link.Stream.StreamId)||seen.has(key))return null;
-  seen.add(key);
-  rows.push([key,link.AwcSHA256.toLowerCase(),route(link.Candidates[0].Path),link.Stream.Frames,link.Stream.SampleRate,link.Stream.Codec,...(context==='npc'?[route(link.Candidates[0].SourceArchive),index]:[])].join('|'));
+  if(link.State!=='verified-installed-container-and-stream'||link.CandidateCount!==1||link.Candidates.length!==1||!digest(link.AwcSHA256)||!link.Stream)return null;
+  const archive=route(link.Candidates[0]?.SourceArchive),entry=route(link.Candidates[0]?.Path);
+  if(!archive||!entry||!streamId||streamId!==(fullId&0x1fffffff)||streamId!==parseId(link.Stream.StreamId)||seen.has(streamId))return null;
+  seen.add(streamId);
+  rows.push([streamId,link.AwcSHA256.toLowerCase(),archive,entry,link.Stream.Frames,link.Stream.SampleRate,link.Stream.Codec]);
  }
- return rows.sort().join('\n');
+ return JSON.stringify(rows);
 }
 export function loadInstalledStockRegistry({catalogFile,catalogSha256,assets,npcAssets=null}){
  if(!digest(catalogSha256)||fs.statSync(catalogFile).size>128*1024*1024)throw Error('bounded digest-pinned catalogue required');

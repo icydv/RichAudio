@@ -5,9 +5,50 @@ using System.Collections.ObjectModel;
 namespace RichAudio.Settings.InGame
 {
     public enum MenuInput { Up, Down, Left, Right, Accept, Back }
-    public enum MenuAction { None, Apply, Close, Reset, StartRecording, StopRecording, StartAudioTest, StopAudioTest }
-    public enum DrawCommandKind { Rectangle, Text }
-    public enum HitRegionKind { Row, QualityChoice, AccelerationChoice, Level, MenuKeyChoice }
+    public enum MenuAction { None, Apply, Close, Reset, StartRecording, StopRecording, StartAudioTest, StopAudioTest, OpenSoundMap,
+        BuildMap, RebuildMap, RetryMap, ResumeMap }
+    public enum DrawCommandKind { Rectangle, Text, RoundedRectangle, Outline, Line, Circle, Logo, Icon, Surface, Clip, Restore, Slider, LogoProgress }
+    public enum HitRegionKind { Row, QualityChoice, AccelerationChoice, Level, MenuKeyChoice, Category, MapSetupAction }
+
+    public enum MapSetupStage { Checking, Missing, Stale, Corrupt, Uncertain, Working, Failed, Interrupted, Ready, SavedVerified }
+    public enum MapSetupAction { None, Build, Rebuild, Retry, Resume }
+    public sealed class MapSetupStatus
+    {
+        public readonly MapSetupStage Stage;
+        public readonly MapSetupAction Action;
+        public readonly string Detail,PhaseLabel;
+        public readonly double? ProgressPercent;
+        public bool IsReady { get { return Stage==MapSetupStage.Ready; } }
+
+        public MapSetupStatus(MapSetupStage stage,string detail=null,double? progressPercent=null)
+            : this(stage,detail,progressPercent,null) {}
+
+        public MapSetupStatus(MapSetupStage stage,string detail,double? progressPercent,string phaseLabel)
+        {
+            if(!Enum.IsDefined(typeof(MapSetupStage),stage))throw new ArgumentOutOfRangeException("stage");
+            if(progressPercent.HasValue&&(stage!=MapSetupStage.Working||Double.IsNaN(progressPercent.Value)||
+                Double.IsInfinity(progressPercent.Value)||progressPercent.Value<0||progressPercent.Value>100))
+                throw new ArgumentOutOfRangeException("progressPercent");
+            Stage=stage;ProgressPercent=progressPercent;
+            detail=(detail??"").Replace('\r',' ').Replace('\n',' ');
+            Detail=detail.Length>220?detail.Substring(0,220):detail;
+            phaseLabel=(phaseLabel??"").Replace('\r',' ').Replace('\n',' ');
+            PhaseLabel=phaseLabel.Length>64?phaseLabel.Substring(0,64):phaseLabel;
+            switch(stage){
+                case MapSetupStage.Missing:Action=MapSetupAction.Build;break;
+                case MapSetupStage.Stale:
+                case MapSetupStage.Corrupt:Action=MapSetupAction.Rebuild;break;
+                case MapSetupStage.SavedVerified:
+                case MapSetupStage.Uncertain:
+                case MapSetupStage.Failed:Action=MapSetupAction.Retry;break;
+                case MapSetupStage.Interrupted:Action=MapSetupAction.Resume;break;
+                default:Action=MapSetupAction.None;break;
+            }
+        }
+
+        internal bool Same(MapSetupStatus other)
+        {return other!=null&&Stage==other.Stage&&ProgressPercent==other.ProgressPercent&&Detail==other.Detail&&PhaseLabel==other.PhaseLabel;}
+    }
 
     public sealed class MenuPreferences
     {
@@ -44,35 +85,39 @@ namespace RichAudio.Settings.InGame
 
     public sealed class MenuStatus
     {
-        public readonly bool Available,StockAudioActive;
+        public readonly bool Available,StockAudioActive,NativeAudioOnly;
         public readonly string RequestedQuality,ActiveQuality,RequestedAcceleration,ActiveAcceleration,Device,FallbackReason,Detail;
         public readonly int PathBudget;
         public readonly long GpuResultsApplied;
         public readonly bool? ActiveOutputEnabled,ActiveEarlyReflections;
         public readonly double? ActiveOutputLevel;
         public readonly string WorldDetail;
+        public readonly string SettingsDetail;
         private static string Bounded(string value,int length)
         {if(String.IsNullOrEmpty(value))return "";value=value.Replace('\r',' ').Replace('\n',' ');return value.Length>length?value.Substring(0,length):value;}
         private MenuStatus(bool available,string requestedQuality,string activeQuality,string requestedAcceleration,
             string activeAcceleration,string device,string fallbackReason,int pathBudget,long gpuResultsApplied,string detail,
-            bool? outputEnabled=null,double? outputLevel=null,bool? earlyReflections=null,bool stockAudioActive=false,string worldDetail=null)
+            bool? outputEnabled=null,double? outputLevel=null,bool? earlyReflections=null,bool stockAudioActive=false,string worldDetail=null,bool nativeAudioOnly=false,string settingsDetail=null)
         {
-            Available=available;StockAudioActive=stockAudioActive;RequestedQuality=Bounded(requestedQuality,24);ActiveQuality=Bounded(activeQuality,24);
+            Available=available;StockAudioActive=stockAudioActive;NativeAudioOnly=nativeAudioOnly;RequestedQuality=Bounded(requestedQuality,24);ActiveQuality=Bounded(activeQuality,24);
             RequestedAcceleration=Bounded(requestedAcceleration,12);ActiveAcceleration=Bounded(activeAcceleration,12);
             Device=Bounded(device,128);FallbackReason=Bounded(fallbackReason,180);PathBudget=pathBudget;
             GpuResultsApplied=gpuResultsApplied;Detail=Bounded(detail,260);
             ActiveOutputEnabled=outputEnabled;ActiveOutputLevel=outputLevel;ActiveEarlyReflections=earlyReflections;
             WorldDetail=Bounded(worldDetail,150);
+            SettingsDetail=Bounded(settingsDetail,80);
         }
         public static MenuStatus Unavailable(string reason)
         {return new MenuStatus(false,"","","","","","",0,0,String.IsNullOrEmpty(reason)?"Host status unavailable":reason);}
         public static MenuStatus StockFallback()
         {return new MenuStatus(false,"","","","","","",0,0,"RichAudio processing is stopped. GTA keeps its original vehicle sounds.",stockAudioActive:true);}
+        public static MenuStatus NativeOnly()
+        {return new MenuStatus(false,"","","","","","",0,0,"RichAudio active vehicle cap: 0 / cap 0 paths/source",stockAudioActive:true,nativeAudioOnly:true);}
         public MenuStatus WithWorldDetail(string detail)
-        {return new MenuStatus(Available,RequestedQuality,ActiveQuality,RequestedAcceleration,ActiveAcceleration,Device,FallbackReason,PathBudget,GpuResultsApplied,Detail,ActiveOutputEnabled,ActiveOutputLevel,ActiveEarlyReflections,StockAudioActive,detail);}
+        {return new MenuStatus(Available,RequestedQuality,ActiveQuality,RequestedAcceleration,ActiveAcceleration,Device,FallbackReason,PathBudget,GpuResultsApplied,Detail,ActiveOutputEnabled,ActiveOutputLevel,ActiveEarlyReflections,StockAudioActive,detail,NativeAudioOnly,SettingsDetail);}
         public static MenuStatus Measured(string requestedQuality,string activeQuality,string requestedAcceleration,string activeAcceleration,
             string device,string fallbackReason,int pathBudget,long gpuResultsApplied,string detail,
-            bool? outputEnabled=null,double? outputLevel=null,bool? earlyReflections=null)
+            bool? outputEnabled=null,double? outputLevel=null,bool? earlyReflections=null,string settingsDetail=null)
         {
             int activeIndex=Array.IndexOf(MenuPreferences.Qualities,activeQuality);
             if(Array.IndexOf(MenuPreferences.Qualities,requestedQuality)<0||Array.IndexOf(MenuPreferences.Qualities,activeQuality)<1||
@@ -83,7 +128,7 @@ namespace RichAudio.Settings.InGame
             if(outputLevel.HasValue&&(Double.IsNaN(outputLevel.Value)||Double.IsInfinity(outputLevel.Value)||outputLevel.Value<0||outputLevel.Value>1))
                 return Unavailable("Active output level is invalid");
             return new MenuStatus(true,requestedQuality,activeQuality,requestedAcceleration,activeAcceleration,device,
-                fallbackReason,pathBudget,gpuResultsApplied,detail,outputEnabled,outputLevel,earlyReflections);
+                fallbackReason,pathBudget,gpuResultsApplied,detail,outputEnabled,outputLevel,earlyReflections,settingsDetail:settingsDetail);
         }
     }
 
@@ -94,26 +139,42 @@ namespace RichAudio.Settings.InGame
         public readonly int Argb;
         public readonly string Text;
         public readonly bool Bold;
-        public DrawCommand(DrawCommandKind kind,float x,float y,float width,float height,int argb,string text=null,float fontSize=0,bool bold=false)
-        {Kind=kind;X=x;Y=y;Width=width;Height=height;Argb=argb;Text=text??"";FontSize=fontSize;Bold=bold;}
+        public readonly string FontFace,Align;
+        public readonly float Tracking,Radius,Value;
+        public readonly double? Progress;
+        public readonly bool ReducedMotion;
+        public readonly double AnimationSeconds;
+        public DrawCommand(DrawCommandKind kind,float x,float y,float width,float height,int argb,string text=null,float fontSize=0,bool bold=false,
+            string fontFace="UI",float tracking=0,string align="left",float radius=0,float value=0,
+            double? progress=null,bool reducedMotion=false,double animationSeconds=0)
+        {Kind=kind;X=x;Y=y;Width=width;Height=height;Argb=argb;Text=text??"";FontSize=fontSize;Bold=bold;
+            FontFace=fontFace;Tracking=tracking;Align=align;Radius=radius;Value=value;
+            Progress=progress;ReducedMotion=reducedMotion;AnimationSeconds=animationSeconds;}
     }
     public sealed class HitRegion
     {
         public readonly HitRegionKind Kind;
         public readonly int RowIndex,ValueIndex;
         public readonly float X,Y,Width,Height;
-        public HitRegion(HitRegionKind kind,int rowIndex,int valueIndex,float x,float y,float width,float height)
-        {Kind=kind;RowIndex=rowIndex;ValueIndex=valueIndex;X=x;Y=y;Width=width;Height=height;}
+        public readonly string AccessibleName;
+        public HitRegion(HitRegionKind kind,int rowIndex,int valueIndex,float x,float y,float width,float height,string accessibleName="")
+        {Kind=kind;RowIndex=rowIndex;ValueIndex=valueIndex;X=x;Y=y;Width=width;Height=height;AccessibleName=accessibleName;}
         public bool Contains(float x,float y){return x>=X&&y>=Y&&x<X+Width&&y<Y+Height;}
     }
     public sealed class MenuFrame
     {
         public readonly ReadOnlyCollection<DrawCommand> Commands;
         public readonly ReadOnlyCollection<HitRegion> Regions;
-        public MenuFrame(DrawCommand[] commands,HitRegion[] regions)
+        public readonly bool Monolith;
+        public readonly int Width,Height;
+        public readonly MonolithState Motion;
+        public MenuFrame(DrawCommand[] commands,HitRegion[] regions,bool monolith=false,int width=0,int height=0)
         {
             if(commands.Length>256||regions.Length>64)throw new InvalidOperationException("Bounded menu frame required");
             Commands=Array.AsReadOnly((DrawCommand[])commands.Clone());Regions=Array.AsReadOnly((HitRegion[])regions.Clone());
+            Monolith=monolith;Width=width;Height=height;
         }
+        internal MenuFrame(MenuFrame frame,MonolithState motion)
+        {Commands=frame.Commands;Regions=frame.Regions;Monolith=frame.Monolith;Width=frame.Width;Height=frame.Height;Motion=motion;}
     }
 }

@@ -34,6 +34,29 @@ test('passive lease preserves original age, ordering, identity and invalid state
  assert.ok(feed.accept({...sample(1501,3),sessionId:'c'.repeat(32),listener:{...sample().listener,valid:false,reason:'paused'}}).accepted);assert.equal(feed.status().available,false);
  assert.equal(feed.accept({...sample(1501,3),listener:{...sample().listener,position:[NaN,0,0]}}).accepted,false);
 });
+test('passive vehicle observations retain their own age and never become acoustic frames',async()=>{
+ const root=temp();let now=1000;const owner='e'.repeat(32);
+ const service=await startSoundMap({root,port:0,ownerId:owner,now:()=>now,passiveOnly:true});
+ const request=async(route,payload)=>{
+  const response=await fetch(service.descriptor.url+route,{method:payload===undefined?'GET':'POST',headers:{
+   'X-RichAudio-Token':service.descriptor.token,'Content-Type':'application/json'},body:payload===undefined?undefined:JSON.stringify(payload)});
+  return {code:response.status,data:await response.json()};
+ };
+ const earlier={model:0xf1234567,position:[16,21,2],playerDriver:false,offsetMs:-20};
+ const later={model:0x00ab0123,position:[1,1,3],playerDriver:true,offsetMs:10};
+ try{
+  for(const route of ['/api/record/start','/api/host/control','/api/telemetry','/api/replay/open'])assert.equal((await request(route,{})).code,403);
+  const bad=[{...earlier,model:-1},{...earlier,position:[1,2,null]},{...earlier,offsetMs:-51},{...earlier,sourceId:'rendered'},null];
+  for(const candidate of bad)assert.equal((await request('/api/passive',{...sample(),nearbyVehicles:[candidate]})).data.accepted,false);
+  assert.equal((await request('/api/passive',{...sample(),nearbyVehicles:Array(9).fill(earlier)})).data.accepted,false);
+  assert.equal((await request('/api/passive',{...sample(),nearbyVehicles:[earlier,later]})).data.accepted,true);
+  let {data}=await request('/api/frame');
+  assert.deepEqual(data.passive.nearbyVehicles,[earlier,later]);
+  assert.equal(data.frame,null);assert.equal(data.geometry,null);assert.equal(data.status.audio.hostConnected,false);
+  now=1481;({data}=await request('/api/frame'));assert.deepEqual(data.passive.nearbyVehicles,[later]);
+  now=1501;({data}=await request('/api/frame'));assert.deepEqual(data.passive.nearbyVehicles,[]);
+ }finally{await service.close();clean(root);}
+});
 test('view-only map binds passive interior identity and original expiry without acoustic telemetry',()=>{
  let now=1000;const feed=new PassiveListener(()=>now,{viewOnlyMap:true});
  const interiorReadback={outcome:'observed',proxy:91,ready:true,archetype:0xf1234567,origin:[1,2,3],offsetMs:-12};
@@ -145,7 +168,7 @@ test('actual local service keeps passive identity and recording separate, owner 
  assert.equal((await request('/api/service/stop',{ownerId:owner})).data.stopping,true);
  }finally{await service.close();clean(root);}
 });
-for(const stopMode of ['normal','abort'])test(`actual C# mailbox automatically starts and ${stopMode} stops owned service after simulated Story ready, without host`, {skip:process.platform!=='win32'}, async()=>{
+for(const stopMode of ['normal','abort','demand'])test(`actual C# mailbox runs and stops its owned local service (${stopMode})`, {skip:process.platform!=='win32'}, async()=>{
  const root=temp();copyPassiveService(root);
  const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));
  const child=spawn(path.join(repo,'build','passive-soundmap','RichAudio.Passive.Tests.exe'),[root,process.execPath,String(port),stopMode],{windowsHide:true});let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
@@ -154,6 +177,11 @@ for(const stopMode of ['normal','abort'])test(`actual C# mailbox automatically s
  try{const descriptor=path.join(root,'.local','soundmap','service.json');await until(()=>fs.existsSync(descriptor));const d=JSON.parse(fs.readFileSync(descriptor));let state;
  await until(async()=>{const r=await fetch(d.url+'/api/frame',{headers:{'X-RichAudio-Token':d.token}});state=await r.json();return state.status.passive.accepted>=3;});
  assert.ok(state.status.passive.available);assert.equal(state.frame,null);assert.equal(state.status.audio.hostConnected,false);assert.equal(state.status.recording,null);assert.equal(state.passive.listener.reason,'device-free-injected-camera');assert.ok(state.passive.listener.position[0]>0);
+ if(stopMode==='demand'){
+  assert.equal(state.status.passiveOnly,true);assert.equal(state.passive.nearbyVehicles.length,1);
+  assert.equal(state.passive.nearbyVehicles[0].model,0xf1234567);assert.equal(state.passive.nearbyVehicles[0].playerDriver,true);
+  assert.deepEqual(state.passive.nearbyVehicles[0].position,[5,6,7]);assert.ok(Math.abs(state.passive.nearbyVehicles[0].offsetMs+10)<.01);
+ }else assert.equal(state.passive.nearbyVehicles,undefined);
  fs.writeFileSync(path.join(root,'stop-fixture'),'stop');assert.equal(await exit,0,output);const result=JSON.parse(fs.readFileSync(path.join(root,'.local','soundmap','passive-result.json')));assert.ok(result.accepted>=3);assert.equal(result.serviceOwned,true);assert.equal(result.windowOwned,false);assert.equal(result.audioOpened,false);assert.equal(result.sensingStarted,false);assert.equal(result.diagnostic,'tracking-passive-native');
  await assert.rejects(fetch(d.url+'/api/status',{signal:AbortSignal.timeout(500)}),'owned service is gone after disposal');console.log(JSON.stringify({test:'actual-passive-components',accepted:result.accepted,audioHostStarted:false,serviceOwnedStopped:true,scope:'injected camera; real GTA getters remain live-unverified'}));
  }finally{if(child.exitCode===null){fs.writeFileSync(path.join(root,'stop-fixture'),'stop');await exit;}clean(root);}
@@ -164,6 +192,15 @@ test('controlled host transport failure leaves explicit recording failure and in
  try{const id=(await post('/api/record/start',{})).recording.id;await post('/api/host/event',{type:'owned-capture-start',recordingId:id});await post('/api/host/event',{type:'host-capture-stop',recordingId:id,terminalFailure:'Listener terminal: freshness/invalid-age'});await post('/api/record/stop',{id});
  const replay=service.recorder.open(id);assert.ok(replay.events.some(e=>e.type==='host-terminal-failure'));assert.ok(replay.manifest.audio.gaps.some(g=>g.reason==='host-terminal-failure'&&g.tailConfirmed===false));assert.equal(replay.audioPlayable,false);
  }finally{await service.close();clean(root);}
+});
+
+for(const failure of ['sidecar-failure','start-failure'])test(`failed passive SoundMap stops requesting vehicle observations (${failure})`,{skip:process.platform!=='win32'},()=>{
+ const root=temp(),exe=path.join(repo,'build','passive-soundmap','RichAudio.Passive.Tests.exe');
+ try{
+  const result=spawnSync(exe,[root,process.execPath,'17833',failure],{windowsHide:true,encoding:'utf8',timeout:5000});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.equal(fs.existsSync(path.join(root,'.local','soundmap','service.json')),false);
+ }finally{clean(root);}
 });
 
 test('actual native passive bridge reconnects after owned service exits without stopping an external replacement',{skip:process.platform!=='win32'},async()=>{

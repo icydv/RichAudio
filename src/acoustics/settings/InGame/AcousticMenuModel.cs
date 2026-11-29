@@ -5,6 +5,7 @@ namespace RichAudio.Settings.InGame
     public sealed partial class AcousticMenuModel
     {
         public const int RowCount=14,MenuKeyRow=9,ApplyRow=10,ResetRow=11,BackRow=12,RecordingRow=13;
+        private static readonly int[] MapSetupRows={ApplyRow,RecordingRow,BackRow};
         public bool Visible {get;private set;}
         public int SelectedIndex {get;private set;}
         public MenuPreferences Pending {get;private set;}
@@ -15,20 +16,68 @@ namespace RichAudio.Settings.InGame
         public bool RecordingPending {get;private set;}
         public bool AudioTestRecordingMode {get;private set;}
         public string RecordingDetail {get;private set;}
+        private readonly bool openSoundMapAvailable;
         public bool Dirty {get{return !Pending.Same(baseline);}}
         public string Notice {get;private set;}
         public bool NoticeIsError {get;private set;}
         private MenuPreferences baseline;
         private MenuFrame lastFrame;
+        private MapSetupStatus mapSetup;
+        private bool MapSetupBlocksControls { get { return mapSetup!=null&&!mapSetup.IsReady; } }
         private float lastMouseX=Single.NaN,lastMouseY=Single.NaN;
-        public AcousticMenuModel(){baseline=Pending=MenuPreferences.Defaults;CanApply=true;Notice="";}
+        public AcousticMenuModel():this(false){}
+        public AcousticMenuModel(bool openSoundMapAvailable)
+        {this.openSoundMapAvailable=openSoundMapAvailable;baseline=Pending=MenuPreferences.Defaults;CanApply=true;Notice="";}
         public void Open(MenuPreferences preferences,bool canApply=true)
         {
             if(preferences==null)throw new ArgumentNullException("preferences");
             baseline=Pending=preferences.With();CanApply=canApply;ResetAvailable=false;SelectedIndex=0;Visible=true;Notice="";NoticeIsError=false;
+            if(MapSetupBlocksControls)SelectedIndex=MapSetupDefaultRow();
+            page=0;scroll=0;
             lastMouseX=lastMouseY=Single.NaN;lastFrame=null;
         }
         public void Close(){Visible=false;Pending=baseline.With();lastFrame=null;}
+        public void SetMapSetupStatus(MapSetupStatus status)
+        {
+            if(status==null)throw new ArgumentNullException("status");
+            if(status.Same(mapSetup))return;
+            bool completedBuild=Visible&&status.IsReady&&mapSetup!=null&&mapSetup.Stage==MapSetupStage.Working;
+            bool blocksControls=!status.IsReady;
+            bool changedPage=MapSetupBlocksControls!=blocksControls;
+            bool changedAction=mapSetup==null||mapSetup.Action!=status.Action;
+            mapSetup=status;lastFrame=null;
+            if(changedPage||changedAction&&blocksControls){
+                SelectedIndex=blocksControls?MapSetupDefaultRow():0;
+                page=0;scroll=0;
+            }
+            if(completedBuild)SetNotice("100% — Acoustic map ready");
+        }
+        private int MapSetupDefaultRow(){return mapSetup.Action==MapSetupAction.None?BackRow:ApplyRow;}
+        private MenuAction HandleMapSetup(MenuInput input)
+        {
+            if(input==MenuInput.Accept){
+                if(SelectedIndex==BackRow){Close();return MenuAction.Close;}
+                if(SelectedIndex==RecordingRow&&openSoundMapAvailable){Close();return MenuAction.OpenSoundMap;}
+                if(SelectedIndex!=ApplyRow)return MenuAction.None;
+                switch(mapSetup.Action){
+                    case MapSetupAction.Build:return MenuAction.BuildMap;
+                    case MapSetupAction.Rebuild:return MenuAction.RebuildMap;
+                    case MapSetupAction.Retry:return MenuAction.RetryMap;
+                    case MapSetupAction.Resume:return MenuAction.ResumeMap;
+                }
+            }
+            else if(input==MenuInput.Up||input==MenuInput.Down||input==MenuInput.Left||input==MenuInput.Right){
+                int direction=input==MenuInput.Up||input==MenuInput.Left?-1:1;
+                int index=Array.IndexOf(MapSetupRows,SelectedIndex);
+                for(int step=0;step<MapSetupRows.Length;step++){
+                    index=(index+direction+MapSetupRows.Length)%MapSetupRows.Length;
+                    int row=MapSetupRows[index];
+                    if(row==ApplyRow&&mapSetup.Action==MapSetupAction.None||row==RecordingRow&&!openSoundMapAvailable)continue;
+                    SelectedIndex=row;break;
+                }
+            }
+            return MenuAction.None;
+        }
         public void SetWritable(bool canApply){CanApply=canApply;}
         public void SetResetAvailable(bool resetAvailable){ResetAvailable=resetAvailable;}
         public void SetRecording(bool available,bool active,bool pending,string detail)
@@ -48,6 +97,7 @@ namespace RichAudio.Settings.InGame
         {
             if(!Visible)return MenuAction.None;
             if(input==MenuInput.Back){Close();return MenuAction.Close;}
+            if(MapSetupBlocksControls)return HandleMapSetup(input);
             if(input==MenuInput.Up){SelectedIndex=(SelectedIndex+RowCount-1)%RowCount;return MenuAction.None;}
             if(input==MenuInput.Down){SelectedIndex=(SelectedIndex+1)%RowCount;return MenuAction.None;}
             if(input==MenuInput.Left||input==MenuInput.Right){
@@ -67,6 +117,7 @@ namespace RichAudio.Settings.InGame
                 }
                 if(SelectedIndex==BackRow){Close();return MenuAction.Close;}
                 if(SelectedIndex==RecordingRow){
+                    if(openSoundMapAvailable){Close();return MenuAction.OpenSoundMap;}
                     if(!RecordingAvailable||RecordingPending){SetNotice(RecordingDetail??"Recorder unavailable or request pending",true);return MenuAction.None;}
                     SetNotice("Recording request queued; completion is confirmed by the recorder service.");
                     if(AudioTestRecordingMode)return RecordingActive?MenuAction.StopAudioTest:MenuAction.StartAudioTest;
@@ -106,6 +157,12 @@ namespace RichAudio.Settings.InGame
             for(int i=lastFrame.Regions.Count-1;i>=0;i--)if(lastFrame.Regions[i].Contains(pixelX,pixelY)){hit=lastFrame.Regions[i];break;}
             if(hit==null)return MenuAction.None;if(moved||click)SelectedIndex=hit.RowIndex;
             if(!click)return MenuAction.None;
+            if(MapSetupBlocksControls){
+                bool setupAction=hit.Kind==HitRegionKind.MapSetupAction&&hit.ValueIndex==(int)mapSetup.Action;
+                bool closeOrView=hit.Kind==HitRegionKind.Row&&(hit.RowIndex==BackRow||hit.RowIndex==RecordingRow&&openSoundMapAvailable);
+                return setupAction||closeOrView?Handle(MenuInput.Accept):MenuAction.None;
+            }
+            if(hit.Kind==HitRegionKind.Category){page=hit.ValueIndex;scroll=0;return MenuAction.None;}
             if(hit.Kind==HitRegionKind.QualityChoice){Pending=Pending.With(quality:MenuPreferences.Qualities[hit.ValueIndex]);SetNotice("Pending changes. Apply to save.");return MenuAction.None;}
             if(hit.Kind==HitRegionKind.AccelerationChoice){Pending=Pending.With(acceleration:MenuPreferences.Accelerations[hit.ValueIndex]);SetNotice("Pending changes. Apply to save.");return MenuAction.None;}
             if(hit.Kind==HitRegionKind.MenuKeyChoice){Pending=Pending.With(menuToggleKey:MenuPreferences.MenuToggleKeys[hit.ValueIndex]);SetNotice("Menu key selected. Apply to save; other mods may use the same key.");return MenuAction.None;}

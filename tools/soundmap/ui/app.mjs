@@ -18,6 +18,7 @@ const mixedRoutes=new MixedRoutes();
 const format=n=>Number.isFinite(n)?n.toFixed(2):'unavailable';
 const fileReplay=info=>info?.kind==='offline-rendered-file'||info?.kind==='clocked-discard-file';
 const vehicleName=v=>v.model===0xb779a091?'ADDER':v.model===0xf9300cc5?'Bati':v.vehicle;
+const liveVehicleName=v=>v.model===0xb779a091||v.model===0xf9300cc5?vehicleName(v):`Model 0x${v.model.toString(16).padStart(8,'0')}`;
 const time=n=>{const ms=Math.max(0,Math.round(n||0));return `${String(Math.floor(ms/60000)).padStart(2,'0')}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`;};
 const safeText=(el,value)=>{el.textContent=String(value??'unavailable');};
 function notice(message,error=false){safeText($('notice'),message);$('notice').className=error?'error':'';$('notice').style.display='block';noticeUntil=performance.now()+8000;}
@@ -125,7 +126,7 @@ function draw(now){
         camera.scale=Math.min(48,.75*Math.min(bounds.width,bounds.height)/Math.max(10,span));
       }else{
         camera.target=view.listener?.valid?[...view.listener.position]:cached.visible?[...cached.target]:[0,0,0];
-        camera.scale=isReplay&&fileReplay(replayAudioInfo)?Math.min(65,Math.max(24,Math.min(bounds.width,bounds.height)/13)):13;
+        camera.scale=view.kind==='passive'&&view.nearbyVehicles?4:isReplay&&fileReplay(replayAudioInfo)?Math.min(65,Math.max(24,Math.min(bounds.width,bounds.height)/13)):13;
       }
     }
     contextSelectionKey='';
@@ -243,6 +244,15 @@ function draw(now){
   const renderedVoices=f?.renderedVoices??[];
   for(const source of f?.sources||[]){
     if(source.valid===false)continue;
+    const role=view.liveVehicleVoices&&/^stock:slot[0-4]:(engine|exhaust)$/.exec(source.id)?.[1];
+    if(role){
+      const voice=view.liveVehicleVoices.find(v=>source.id===v[role]&&source.generation%(2**32)===v.renderGeneration);
+      if(voice?.appliedRoles.includes(role)){
+        const primary=role===(voice.appliedRoles.includes('engine')?'engine':'exhaust');
+        dot(source.position,trafficColor(voice.engine),primary?7:3,primary?liveVehicleName(voice):undefined,true);
+      }
+      continue;
+    }
     const index=renderedVoices.findIndex(voice=>source.id===voice.engine||source.id===voice.exhaust);
     const voice=renderedVoices[index];
     if (['traffic','clocked'].includes(f.take) && voice) {
@@ -252,6 +262,12 @@ function draw(now){
       const label=voice?vehicleName(voice)+' '+(source.id===voice.engine?'engine':'exhaust'):source.id;
       dot(source.position,index===1?'#8fd8ff':'#ffbc80',8,label,true);
     }
+  }
+  if(view.kind==='passive'&&!usingAtlas)for(const vehicle of view.nearbyVehicles??[]){
+    const p=project(vehicle.position,camera);
+    ctx.lineWidth=2;
+    ctx.strokeStyle=vehicle.playerDriver?'#f8dc88':'#82d9af';
+    ctx.strokeRect(p.x-4,p.y-4,8,8);
   }
   if(view.listener?.valid&&(!usingAtlas||freshAtlasCamera)){const l=view.listener;dot(l.position,health.expired?'#8897af':'#73bcff',8,view.kind==='passive'?'Camera · passive':'Listener');if(isPoint(l.forward)){const end=l.position.map((n,i)=>n+l.forward[i]*2.5);line([l.position,end],'#b6dcff',3.5,health.expired?[5,4]:[]);dot(end,'#b6dcff',3);}if(isPoint(l.up))line([l.position,l.position.map((n,i)=>n+l.up[i]*1.2)],'#a9c7e9',2);}
   // Fixed-scale axes indicate the model basis only.
@@ -282,13 +298,17 @@ function metadata(now){
   $('status-dot').style.background=h.state==='live'?'#63e8d3':h.state==='passive'?'#73bcff':h.state==='historical'?'#c6adff':'#e4cc80';
   const renderedDrive = isReplay && fileReplay(replayAudioInfo);
   const conditional=f?.readiness?.mode==='listener-only-conditional-direct',inspectionOnly=!g&&context?.inspection05?.mode==='unqualified-xml05';
-  const mode=inspectionOnly?'UNQUALIFIED XML':replayAudioInfo?.kind==='clocked-discard-file'?'CLOCKED OUTPUT':renderedDrive?'AUTHORED DRIVE':isReplay?'HISTORICAL':isCached?'CACHED FIXTURE':serviceStatus.viewOnlyMap?'VIEW-ONLY WORLD':isPassive?'PASSIVE CAMERA':conditional?'CONDITIONAL DIRECT':view.kind==='acoustic'?'ACOUSTIC SOLVER':h.state.toUpperCase();
+  const mode=inspectionOnly?'UNQUALIFIED XML':replayAudioInfo?.kind==='clocked-discard-file'?'CLOCKED OUTPUT':renderedDrive?'AUTHORED DRIVE':isReplay?'HISTORICAL':isCached?'CACHED FIXTURE':serviceStatus.viewOnlyMap?'VIEW-ONLY WORLD':serviceStatus.passiveOnly?'PASSIVE SOUNDMAP':isPassive?'PASSIVE CAMERA':conditional?'CONDITIONAL DIRECT':view.kind==='acoustic'?'ACOUSTIC SOLVER':h.state.toUpperCase();
   safeText($('mode-chip'),mode);safeText($('mode-label'),viewPaused?'VISUAL UPDATES PAUSED':mode);
   safeText($('scene-title'),replayAudioInfo?.auditionTitle??(mixedRoutes.enabled?f?'Mapped exterior reflections':replayAudioInfo?.kind==='clocked-discard-file'?'No map observation at this cursor':'Between takes':isCached?'Cached acoustic geometry.':isPassive?'Your listener, live.':f?renderedDrive?'Vehicle pass at a cached wall.':isReplay?'A recorded acoustic moment.':'Sound, mapped.':'Ready when Story Mode is.'));
   if(!g&&context?.inspection05?.mode==='unqualified-xml05')safeText($('scene-title'),'Unqualified XML inspection.');
   if(isPassive&&h.expired)safeText($('scene-title'),'Camera tracking unavailable.');
   const coverage=g?`${g.surfaces.length} finite surfaces · ${g.coverage}. `:'No accepted geometry. ';
   safeText($('knowledge'),isCached?'Original authored cache fixtures only. Tile and room boxes are bounds, not invented walls. Unsupported, unprepared and outside space remain unknown. Runtime doors and activation are unavailable.':isPassive?'Passive camera telemetry only. Acoustic processing is inactive. The reference grid is not world geometry.':conditional?'Listener-only conditional direct path. Unobserved space is assumed clear for the owned beacon; this is not verified unobstructed geometry.':coverage+(h.expired?'Geometry unavailable or expired at this moment. ':'')+'Unobserved space remains unknown.');
+  if(isPassive&&view.nearbyVehicles){
+    safeText($('scene-title'),h.expired?'Camera tracking unavailable.':'Camera and nearby vehicles');
+    safeText($('knowledge'),'Green squares are observed vehicles. The gold square marks the vehicle you drive. Acoustic processing is inactive.');
+  }
   if(inspectionOnly)safeText($('knowledge'),'Unqualified XML inspection only. Source identity and placement remain unverified; no acoustic surfaces or solver paths are authorized. Outside coverage is unknown.');
   if(mixedRoutes.enabled)safeText($('knowledge'),g?
     g.surfaces.length+' finite collision faces · partial exterior coverage. Material losses are assumed.':
@@ -320,6 +340,14 @@ function metadata(now){
   $('display-fps').dataset.target=String(fps);$('telemetry-rate').dataset.pollTarget=String(TELEMETRY_POLL_FPS);
   safeText($('grid-note'),isCached?'Reference grid only · authored cache model metres':isPassive?'Reference grid only · native units, physical scale unverified':'Reference grid only · model metres, physical scale unverified');
   $('metrics').replaceChildren();
+  if(view.kind==='acoustic'&&view.liveVehicleVoices){
+    const voices=view.liveVehicleVoices,appliedCount=voices.filter(voice=>voice.appliedRoles.length>0).length;
+    metric('Owned vehicle voices',`${voices.length} assigned · ${appliedCount} with applied paths`);
+    for(const voice of voices){
+      const applied=voice.appliedRoles.length?`Applied paths (${voice.appliedRoles.join(' and ')})`:'Assigned · no applied paths';
+      metric(`${liveVehicleName(voice)} · ${voice.context}`,`${applied} · ${voice.voice} bank · operating point ${format(voice.operatingPoint)} · ${voice.vehicle} g${voice.observedGeneration}`);
+    }
+  }
   for(const voice of f?.renderedVoices??[])
     metric(vehicleName(voice)+' · '+voice.context,voice.voice+' voice · rev '+format(voice.operatingPoint)+' · '+voice.vehicle+' g'+voice.observedGeneration);
   if(atlas&&atlasShown&&!isReplay){
@@ -358,6 +386,7 @@ function metadata(now){
     for(const source of tiles.flatMap(tile=>tile.sources??[]).slice(0,16))metric(source.interiorInstanceId?'Source · observed placement':'Source · static placement',`${source.resourceId} · receipt ${source.receiptSHA256}`);
   }
   metric('Tracking',mode);metric('Session',f?.sessionId||(isPassive?passive.frame.sessionId:'No session'));metric(isPassive?'Camera sequence':'Solver sequence',isPassive?passive.frame.sequence:f?.sequence??'—');
+  if(isPassive&&view.nearbyVehicles)metric('Nearby vehicles observed',view.nearbyVehicles.length);
   metric('Display / telemetry',`${actualFps.toFixed(1)} / ${incoming.toFixed(1)} FPS`);metric('Observation age',Number.isFinite(h.ageMs)?`${format(h.ageMs)} ms`:'unavailable');
   metric('Canvas / device scale',`${Math.round(camera.width)} × ${Math.round(camera.height)} · DPR ${format(devicePixelRatio||1)}`);
   metric('Observation',f?.observationTimeSeconds==null?'unavailable':`${format(f.observationTimeSeconds)} s (original)`);
@@ -387,12 +416,13 @@ function recordingStatus(){
     $('operator-stop').disabled=serviceStatus.operatorMap.stopRequestedAt!==null;
     if(serviceStatus.operatorMap.stopRequestedAt!==null)safeText($('operator-stop'),'Quit GTA normally');
   }
-  if(serviceStatus.viewOnlyMap||serviceStatus.viewOnly&&serviceStatus.worldAtlas){
+  if(serviceStatus.passiveOnly||serviceStatus.viewOnlyMap||serviceStatus.viewOnly&&serviceStatus.worldAtlas){
     document.querySelector('footer').hidden=true;
     if(serviceStatus.worldAtlas)document.body.classList.add('atlas-view-only');
     $('show-cache-world').checked=false;$('show-cache-world').disabled=true;
     $('context-file').disabled=true;
   }
+  if(serviceStatus.passiveOnly)$('popout').hidden=true;
   if(serviceStatus.viewOnly){$('record-start').disabled=$('record-stop').disabled=true;safeText($('record-status'),'View only · recording disabled');return;}
   const r=serviceStatus.recording,active=r&&['recording','starting','stopping'].includes(r.state);
   $('record-start').disabled=!!active||isReplay;$('record-stop').disabled=!active||r?.state==='stopping';

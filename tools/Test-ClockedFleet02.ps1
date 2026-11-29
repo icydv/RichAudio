@@ -18,7 +18,8 @@ param(
     [switch]$NpcSynthesisWorker,
     [switch]$X80Bandlimited,
     [switch]$CpuOnly,
-    [switch]$MultiWall
+    [switch]$MultiWall,
+    [ValidateSet(480, 960)][int]$CallbackFrames = 960
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -96,17 +97,20 @@ $witnessRequested = $CaptureSoundMap -or $PcmWitness -or $env:RICHAUDIO_CLOCKED_
     sourceCommit = (& git -C $repo rev-parse HEAD)
     captureClockedOutput = [bool]($CaptureOutput -or $witnessRequested)
     sampleContributorPcm = $witnessRequested
+    tailDiagnostics = ($env:RICHAUDIO_CLOCKED_TAIL04 -ceq '1')
     rankedReflections = [bool]$RankedReflections
     npcSynthesisWorker = [bool]$NpcSynthesisWorker
     x80Bandlimited = [bool]$X80Bandlimited
     requestedAcceleration = if ($MultiWall -and !$CpuOnly) { 'auto' } else { 'cpu' }
     captureSoundMap = [bool]$CaptureSoundMap
-    mode = $mode; requestedBlocks = $Blocks; requestedPopulation = $Population; warmWall = [bool]$WarmWall; multiWall = [bool]$MultiWall
+    mode = $mode; requestedBlocks = $Blocks; requestedPopulation = $Population; requestedCallbackFrames = $CallbackFrames
+    warmWall = [bool]$WarmWall; multiWall = [bool]$MultiWall
     package = $package; node = (& $node --version)
     compiledAndRuntime = @($owner,$identity,$audioHost,$node,$compiler) | ForEach-Object { Get-FileHash -LiteralPath $_ }
     sources = $files | Get-FileHash
 } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'benchmark-inputs.json')
 $previous = $env:RICHAUDIO_CLOCKED_FLEET_EVIDENCE02
+$previousCallbackFrames = $env:RICHAUDIO_CLOCKED_FLEET_CALLBACK_FRAMES
 $previousEpoch = $env:RICHAUDIO_AUTHORED_WORLD_EPOCH01
 $previousCapture = $env:RICHAUDIO_CLOCKED_CAPTURE_FRAMES
 $previousWitness = $env:RICHAUDIO_CLOCKED_PCM_WITNESS
@@ -119,6 +123,7 @@ try {
         $env:RICHAUDIO_CLOCKED_CAPTURE_FRAMES = [string]($Blocks * 512 + 24 * 48000)
     } else { $env:RICHAUDIO_CLOCKED_CAPTURE_FRAMES = $null }
     $env:RICHAUDIO_CLOCKED_FLEET_EVIDENCE02 = '1'
+    $env:RICHAUDIO_CLOCKED_FLEET_CALLBACK_FRAMES = $CallbackFrames.ToString([CultureInfo]::InvariantCulture)
     $env:RICHAUDIO_AUTHORED_WORLD_EPOCH01 = $package.authoredWorldEpoch
     & $owner --own-fleet $package.root $identity $Blocks $Population
     $exitCode = $LASTEXITCODE
@@ -126,6 +131,12 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'benchmark-exit.json')
     if ($exitCode) { throw "Owned clocked benchmark exited with code $exitCode" }
     $driver = Get-Content -LiteralPath (Join-Path $package.root '.local/fleet-driver.json') -Raw | ConvertFrom-Json
+    $cadence = $driver.final.discardCadence
+    $initialFill = if ($CallbackFrames -eq 480) { 1056 } else { 960 }
+    $callbackQualified = $driver.final.fixture -eq $true -and $driver.final.endpointOpened -eq $false -and
+        $driver.final.fixtureCallbacks -gt 0 -and $driver.final.deviceFreeCallbackFrames -eq $CallbackFrames -and
+        $cadence.callbackFrames -eq $CallbackFrames -and $cadence.initialFillFrames -eq $initialFill -and
+        $cadence.nominalPeriodMilliseconds -eq ($CallbackFrames / 48)
     $producerFile = Join-Path $package.root ('.local/gameplay/' + $driver.session + '/clocked-fleet-producer.json')
     $producer = Get-Content -LiteralPath $producerFile -Raw | ConvertFrom-Json
     $witness = $null
@@ -156,7 +167,7 @@ try {
     }
     $passed = $driver.reason -eq 'workload-complete' -and $driver.closed -and !$driver.final.failure -and
         $sustained -and $populationQualified -and $sceneQualified -and $producer.hardMisses -eq 0 -and
-        $producer.overflowBlocks -eq 0 -and $driver.final.underflowFrames -eq 0 -and $driver.final.discardCadence.deferredCallbacks -eq 0
+        $producer.overflowBlocks -eq 0 -and $driver.final.underflowFrames -eq 0 -and $cadence.deferredCallbacks -eq 0 -and $callbackQualified
     if ($MultiWall) { $passed = $passed -and $producer.allBlocks.throughPipeWriteMisses -eq 0 -and $producer.allBlocks.deliveredBlocks -eq $producer.blocks }
     if ($X80Bandlimited) {
         $passed = $passed -and $producer.preparation.sourceResamplingPreparation.quality -ceq 'bandlimited' -and
@@ -181,17 +192,20 @@ try {
         hardMisses = $producer.hardMisses; underflowFrames = $driver.final.underflowFrames
         expiredSnapshots = $driver.final.expiredSnapshots; reflectedActivePopulation = $reflected
         throughPipeWriteMisses = $producer.allBlocks.throughPipeWriteMisses
-        deferredCallbacks = $driver.final.discardCadence.deferredCallbacks; endpointOpened = $driver.final.endpointOpened
+        requestedCallbackFrames = $CallbackFrames; discardCadence = $cadence; callbackCadenceQualified = $callbackQualified
+        deferredCallbacks = $cadence.deferredCallbacks; endpointOpened = $driver.final.endpointOpened
         installedAtRequestedPopulation = $phases
         trafficMotionCoverage = $trafficMotion
         npcSynthesisWorkerQualified = $workerQualified
         pcmWitnessQualified = $witnessQualified
     } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $out 'benchmark-result.json')
+    if (!$callbackQualified) { throw 'Compiled host receipt does not confirm the requested device-free callback cadence' }
     if (!$passed) { throw 'Clocked benchmark failed its workload, render deadline, or ring delivery gate' }
 } finally {
     $env:RICHAUDIO_CLOCKED_SOUNDMAP = $previousMap
     $env:RICHAUDIO_CLOCKED_PCM_WITNESS = $previousWitness
     $env:RICHAUDIO_CLOCKED_CAPTURE_FRAMES = $previousCapture
     $env:RICHAUDIO_CLOCKED_FLEET_EVIDENCE02 = $previous
+    $env:RICHAUDIO_CLOCKED_FLEET_CALLBACK_FRAMES = $previousCallbackFrames
     $env:RICHAUDIO_AUTHORED_WORLD_EPOCH01 = $previousEpoch
 }

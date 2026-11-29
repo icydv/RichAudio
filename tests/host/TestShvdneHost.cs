@@ -80,6 +80,47 @@ internal static class TestShvdneHost {
    }
   }return 0;
  }
+ static void MountedWorldPlaybackChecks(){
+  const string reason="RichAudio playback blocked: the mounted world and renderer have not been verified.";
+  var legacy=new PlayableConfiguration{RphVersion="1.132.1428.17748"};
+  Check(MountedWorldAudioGate.BlockReason(legacy,GameplayPlaybackRoute.Normal)==reason,"ordinary RPH playback cannot bypass the mounted world gate");
+  var c=Configuration();
+  Check(MountedWorldAudioGate.BlockReason(c,GameplayPlaybackRoute.PrivatePowertrain)==reason,"private host invocation alone cannot bypass the mounted world gate");
+  c.PowertrainVoice="bati-player-on-adder";
+  Check(MountedWorldAudioGate.BlockReason(c,GameplayPlaybackRoute.Normal)==reason&&
+   MountedWorldAudioGate.BlockReason(c,GameplayPlaybackRoute.PrivatePowertrain)==null,"private Adder manifest is limited to its dedicated host mode");
+  Check(MountedWorldAudioGate.BlockReason(Configuration(),GameplayPlaybackRoute.AuthoredFixture)==null&&
+   MountedWorldAudioGate.BlockReason(new PlayableConfiguration{TransportValidationOnly=true},GameplayPlaybackRoute.Normal)==null&&
+   MountedWorldAudioGate.BlockReason(new PlayableConfiguration{OutputSink="environment-observation"},GameplayPlaybackRoute.Normal)==null,
+   "no-endpoint fixture, transport and discard routes remain available");
+  foreach(string hint in new[]{"missing","fresh-positive","stale","corrupt"}){
+   using(var controller=new ShvdneHostController()){
+    var directory=Path.Combine(package,".local","gameplay",controller.Session);
+    if(hint!="missing"){
+     Directory.CreateDirectory(directory);
+     long now=Stopwatch.GetTimestamp();
+     string body=hint=="corrupt"?"{":Json.Serialize(new{hostState="running",session=controller.Session,
+      publicationQpc=hint=="stale"?now-60*Stopwatch.Frequency:now,publicationClockFrequency=Stopwatch.Frequency,
+      installedWorldVerified=true,runtimeActivationVerified=true,rendererAccepted=true,stage="ready",
+      worker=new{type="gameplay-ready",installedWorldQualified=true}});
+     File.WriteAllText(Path.Combine(directory,"host.json"),body);
+    }
+    controller.Start(pointer,game,api);controller.SetStoryReady(true);
+    Until(()=>controller.Attempts>0||controller.State==reason,5000,"normal SHVDNE world admission: "+hint);
+    Check(controller.Attempts==0&&controller.HostPid==0&&controller.State==reason,"normal SHVDNE keeps native sound with "+hint+" evidence");
+    string statusPath=AcousticSettingsStore.StatusPath(AcousticSettingsStore.DefaultPath(package));
+    Until(()=>{
+     try{
+      var row=(Dictionary<string,object>)Json.DeserializeObject(File.ReadAllText(statusPath));
+      var status=(Dictionary<string,object>)row["status"];
+      return Equals(row["hostState"],"stopped")&&Equals(status["reason"],reason)&&
+       Equals(status["integrationMode"],"stock-fallback")&&Equals(status["nativeReplacement"],false);
+     }catch(IOException){return false;}
+    },3000,"report native fallback for "+hint);
+    controller.RequestStop("world-gate-fixture");Check(controller.Join(3000),"blocked supervisor retires safely");
+   }
+  }
+ }
  static void LifecycleChecks(){
   string firstSession;int firstPid;
   using(var controller=new ShvdneHostController(true)){
@@ -122,10 +163,52 @@ internal static class TestShvdneHost {
   }
   using(var signal=GameplayStopSignal.Create(Process.GetCurrentProcess().Id,Guid.Empty.ToString("N"))){bool duplicate=false;try{using(var ignored=GameplayStopSignal.Create(Process.GetCurrentProcess().Id,Guid.Empty.ToString("N"))) {}}catch(InvalidOperationException){duplicate=true;}Check(duplicate,"preexisting shutdown channel is rejected");}
  }
+ static void SilentWorldPreparationChecks(){
+  string file=Path.Combine(package,"playable.json");
+  var manifest=(Dictionary<string,object>)Json.DeserializeObject(File.ReadAllText(file));
+  manifest["worldPreparationObservation"]=true;
+  manifest["outputSink"]="environment-observation";
+  manifest["latencyProfile"]="street-01";
+  File.WriteAllText(file,Json.Serialize(manifest));
+  File.WriteAllText(pointer,Json.Serialize(new{schema=1,packageRoot=package,manifestSha256=PlayableConfiguration.Digest(file)}));
+  string preferences=AcousticSettingsStore.DefaultPath(package);
+  AcousticSettingsStore.Save(package,preferences,new AcousticSettings("quality","cpu",2,false,.75,true,false,"stock-fallback"));
+  string before=PlayableConfiguration.Digest(preferences);
+  using(var controller=new ShvdneHostController()){
+   controller.Start(pointer,game,api);
+   Until(()=>controller.State=="waiting for offline Story Mode",5000,"world probe waits for the real Story gate");
+   Check(controller.Attempts==0&&controller.HostPid==0,"silent world preparation has no early host");
+   controller.SetStoryReady(true);
+   Until(()=>controller.HostPid>0,3000,"silent world preparation does not require enabled playback preferences");
+   Until(()=>Received(controller)>0,5000,"silent world preparation receives current observations",()=>controller.Publish(Frame(controller.Session)));
+   Until(()=>controller.State=="environment observation: no RichAudio endpoint",3000,"probe supervisor publishes device-free operation");
+   Check(controller.Attempts==1&&controller.State=="environment observation: no RichAudio endpoint",
+    "explicit world preparation starts the normal device-free observation host");
+   Check(PlayableConfiguration.Digest(preferences)==before,"silent preparation leaves stock preferences byte-identical");
+   controller.SetStoryReady(false);
+   Until(()=>controller.HostPid==0,5000,"loss of Story readiness retires the world probe");
+   controller.RequestStop("world-preparation-fixture");Check(controller.Join(3000),"silent world preparation stops normally");
+  }
+  foreach(var invalid in new Dictionary<string,object>{{"outputSink",null},{"latencyProfile","baseline"},
+      {"transportValidationOnly",true},{"demoProfile","PLAYABLE-13"},{"powertrainVoice","bati-player-on-adder"},
+      {"powertrainVoicing","bati-road"},{"powertrainWorld",true},{"integrationFramework","rph"}}){
+   var altered=new Dictionary<string,object>(manifest);
+   altered[invalid.Key]=invalid.Value;
+   string other=Path.Combine(package,"invalid-world-"+invalid.Key+".json");
+   File.WriteAllText(other,Json.Serialize(altered));
+   Reject(()=>PlayableConfiguration.Load(other),"silent world preparation rejects incompatible "+invalid.Key);
+  }
+ }
  static int Main(string[] args){
   try{
    if(args.Length==8&&args[0]=="--gameplay-fixture")return Host(args);
-   if(args.Length!=2)throw new ArgumentException("fresh fixture directory and authentic API3 path required");api=Path.GetFullPath(args[1]);Prepare(Path.GetFullPath(args[0]));ConfigChecks();LifecycleChecks();
+   if(args.Length==8&&args[0]=="--gameplay"){
+    var probe=(Dictionary<string,object>)Json.DeserializeObject(File.ReadAllText(args[1]));object optIn;
+    if(probe.TryGetValue("worldPreparationObservation",out optIn)&&Equals(optIn,true)&&
+      Equals(probe["outputSink"],"environment-observation"))return Host(args);
+    return 2;
+   }
+   if(args.Length!=2)throw new ArgumentException("fresh fixture directory and authentic API3 path required");api=Path.GetFullPath(args[1]);Prepare(Path.GetFullPath(args[0]));ConfigChecks();MountedWorldPlaybackChecks();LifecycleChecks();SilentWorldPreparationChecks();
    File.WriteAllText(Path.Combine(args[0],"result.json"),Json.Serialize(new{passed=true,checks=checks,scope="authored offline host peer, real Windows ownership and IPC; no GTA or endpoint"}));Console.WriteLine("PASS SHVDNE host boundary: "+checks+" checks; no GTA or audio endpoint");return 0;
   }catch(Exception e){Console.Error.WriteLine(e);return 1;}
  }

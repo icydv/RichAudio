@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Web.Script.Serialization;
 namespace RichAudio.Settings.InGame
 {
@@ -16,7 +17,7 @@ namespace RichAudio.Settings.InGame
             var wrapper=new Dictionary<string,object>{{"schemaVersion",1},{"hostState","running"},{"recordedAtUtc",now.ToString("o")},{"status",status}};
             var json=new JavaScriptSerializer();
             Func<MenuStatus> read=()=>HostMenuStatus.Read(json.Serialize(wrapper),now,5);
-            var cpu=read();Check(cpu.Available&&cpu.ActiveAcceleration=="cpu");Check(cpu.Detail.Contains("waiting for engine acknowledgement"));
+            var cpu=read();Check(cpu.Available&&cpu.ActiveAcceleration=="cpu");Check(cpu.SettingsDetail=="Preferences saved. Waiting for the host.");
             Check(cpu.WorldDetail.Contains("no qualified installed coverage"));
             var world=new Dictionary<string,object>{{"stage","building-missing-regions"},{"installedWorldVerified",false},
                 {"preparation",new Dictionary<string,object>{{"completedEligibleTiles",3},{"eligibleTiles",9},{"totalTiles",12}}}};
@@ -43,7 +44,40 @@ namespace RichAudio.Settings.InGame
             status["gpuResultsApplied"]=true;Check(!read().Available);status["gpuResultsApplied"]=12;
             status["pathBudget"]=65;Check(!read().Available);status["pathBudget"]=32;
             status["activeQuality"]="auto";Check(!read().Available);status["activeQuality"]="quality";
-            status["settingsRevision"]=5;Check(!read().Detail.Contains("waiting for engine acknowledgement"));
+            status["settingsRevision"]=5;Check(read().SettingsDetail=="Host read settings. Renderer block unconfirmed.");
+            wrapper["session"]=new String('a',32);
+            var receipt=new Dictionary<string,object>{{"session",wrapper["session"]},{"revision",4},{"blockSequence",10}};
+            status["appliedSettings"]=receipt;
+            Check(read().SettingsDetail=="Waiting for a block with saved settings.");
+            receipt["revision"]=5;
+            const string applied="Renderer completed a block with saved settings.";
+            Check(read().SettingsDetail==applied);
+            status["fallbackReason"]="Conditional direct sound";
+            var model=new AcousticMenuModel();model.Open(MenuPreferences.Defaults);
+            var panel=model.BuildFrame(1920,1080,read());
+            Check(panel.Commands.Any(command=>command.Text.Contains("Conditional direct sound")));
+            Check(panel.Commands.Any(command=>command.Text==applied));
+            var overlay=model.BuildDiagnosticFrame(1920,1080,read());
+            Check(overlay.Commands.Any(command=>command.Text.Contains("Conditional direct sound")));
+            Check(overlay.Commands.Any(command=>command.Text==applied));
+            status.Remove("fallbackReason");
+            wrapper["hostPid"]=42;
+            Func<string,int,MenuStatus> readOwned=(session,pid)=>HostMenuStatus.Read(json.Serialize(wrapper),now,5,session,pid);
+            Check(!readOwned(new String('b',32),42).Available);
+            Check(!readOwned((string)wrapper["session"],43).Available);
+            Check(!readOwned((string)wrapper["session"],0).Available);
+            Check(readOwned((string)wrapper["session"],42).Available);
+            Check(readOwned((string)wrapper["session"],42).SettingsDetail==applied);
+            wrapper.Remove("hostPid");
+            Check(!readOwned((string)wrapper["session"],42).Available);
+            receipt["session"]=new String('b',32);
+            Check(read().SettingsDetail=="Host read settings. Renderer block unconfirmed.");
+            receipt["session"]=wrapper["session"];receipt.Remove("blockSequence");
+            Check(read().SettingsDetail=="Host read settings. Renderer block unconfirmed.");
+            receipt["blockSequence"]=11;receipt["revision"]=6;
+            Check(read().SettingsDetail=="Host read settings. Renderer block unconfirmed.");
+            status["settingsRevision"]=6;
+            Check(read().SettingsDetail=="Renderer completed a block with newer settings.");
             Check(!HostMenuStatus.Read(null,now).Available);Check(!HostMenuStatus.Read("{}",now).Available);
             Check(!HostMenuStatus.Read("not JSON",now).Available);Check(!HostMenuStatus.Read(new String('x',16385),now).Available);
             wrapper["hostState"]="stopped";wrapper["status"]=new Dictionary<string,object>{{"integrationMode","stock-fallback"},{"nativeReplacement",false},{"reason","GTA stock fallback"}};

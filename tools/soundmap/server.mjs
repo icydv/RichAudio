@@ -6,17 +6,19 @@ import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {SessionRecorder,privateDirectory,replayFrame,LIMITS} from './recorder.mjs';
 import {PassiveListener} from './passive.mjs';
 import {SOUND_MAP_WIRE,geometryWireBudget} from './ui/wire-limits.mjs';
+import {validLiveVehicleVoices} from './ui/model.mjs';
 import {createOperatorMap01} from './operator-map01.mjs';
 
 const ui=path.join(path.dirname(fileURLToPath(import.meta.url)),'ui');
 const wireContract=fileURLToPath(new URL('../../src/acoustics/streaming/soundmap-wire.mjs',import.meta.url));
 const equal=(a,b)=>typeof a==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 async function body(req,limit){const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>limit)throw Error('Request byte bound');chunks.push(chunk);}return Buffer.concat(chunks);}
-export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.now,ownerId=null,installedContext=null,viewOnly=false,viewOnlyMap=false,worldAtlas=null,sourceReceipt=null,sourceMonitor=null,renderedReplay=null,onClosed=()=>{}}={}) {
+export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.now,ownerId=null,installedContext=null,viewOnly=false,viewOnlyMap=false,passiveOnly=false,worldAtlas=null,sourceReceipt=null,sourceMonitor=null,renderedReplay=null,onClosed=()=>{}}={}) {
   if(!Number.isInteger(port)||port<0||port>65535)throw Error('Port bound');
-  if(renderedReplay)viewOnly=true;
-  const privateRoot=privateDirectory(root),token=randomBytes(32).toString('hex'),recorder=new SessionRecorder(privateRoot,{now});
+  if(passiveOnly&&(!ownerId||viewOnlyMap||installedContext||worldAtlas||renderedReplay))throw Error('Passive SoundMap requires an owner and no additional providers');
+  if(renderedReplay||passiveOnly)viewOnly=true;
   if(ownerId!==null&&(typeof ownerId!=='string'||!/^[a-f0-9]{32}$/.test(ownerId)))throw Error('Owner identity bound');
+  const privateRoot=privateDirectory(root),token=randomBytes(32).toString('hex'),recorder=passiveOnly?null:new SessionRecorder(privateRoot,{now});
   // Passive presentation needs only the pure shared wire contract. Load the
   // opt-in cache adapter only after trusted local code publishes one.
   if(viewOnlyMap&&(!viewOnly||!ownerId||!installedContext))throw Error('View-only map requires an owned service and bound context');
@@ -34,7 +36,7 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
   // The sealed camera-only entry point must name its exact atlas explicitly.
   // Ordinary SoundMap startup uses the prepared workspace atlas, if present.
   // Minimal passive packages omit the installed-world modules altogether.
-  const atlasPointer=!viewOnlyMap&&!renderedReplay&&fs.lstatSync(path.resolve(root,'.local','soundmap','world-atlas.json'),{throwIfNoEntry:false});
+  const atlasPointer=!passiveOnly&&!viewOnlyMap&&!renderedReplay&&fs.lstatSync(path.resolve(root,'.local','soundmap','world-atlas.json'),{throwIfNoEntry:false});
   const atlasModule=worldAtlas||atlasPointer?await import('./world-atlas01.mjs'):null;
   const atlasConfig=worldAtlas??(atlasPointer?await atlasModule.configuredWorldAtlas01(root):null);
   const atlas=atlasConfig?await atlasModule.openWorldAtlas01({...atlasConfig,installedContext,sourceReceipt,now,
@@ -54,8 +56,8 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
   let frame=null,receivedAt=0,sessionId=null,streamId=null,sequence=-1,replay=null,lastHost=null,stopping=null;
   const geometry=new Map(),geometrySizes=new Map(),stats={accepted:0,droppedUpdates:0,invalidUpdates:0,sessionChanges:0,geometryCacheEvictions:0};let geometryCacheBytes=0;
   let boundPort;
-  const status=()=>({viewOnly,viewOnlyMap,operatorMap:operator?.status()??null,worldAtlas:atlas?.status()??null,connected:!!frame&&now()-receivedAt<=1500,sessionId,streamId,ageMs:frame?now()-receivedAt:null,...stats,geometryCacheBytes,geometryCacheMaximumBytes:SOUND_MAP_WIRE.serviceGeometryCacheBytes,geometryCacheCount:geometry.size,
-    passive:passive.status(),cacheWorld:cacheWorld.status(),recording:recorder.status(),replay:replay?{id:replay.id,durationMs:replay.durationMs}:null,
+  const status=()=>({viewOnly,viewOnlyMap,...(passiveOnly?{passiveOnly}:{}),operatorMap:operator?.status()??null,worldAtlas:atlas?.status()??null,connected:!!frame&&now()-receivedAt<=1500,sessionId,streamId,ageMs:frame?now()-receivedAt:null,...stats,geometryCacheBytes,geometryCacheMaximumBytes:SOUND_MAP_WIRE.serviceGeometryCacheBytes,geometryCacheCount:geometry.size,
+    passive:passive.status(),cacheWorld:cacheWorld.status(),recording:recorder?.status()??null,replay:replay?{id:replay.id,durationMs:replay.durationMs}:null,
     audio:{hostConnected:!!lastHost&&now()-lastHost.receivedAt<1500,host:lastHost?.info??null}});
   const server=http.createServer(async(req,res)=>{
     const origin='http://127.0.0.1:'+boundPort;
@@ -67,6 +69,10 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
       if(req.headers.host!=='127.0.0.1:'+boundPort||req.headers.origin&&req.headers.origin!==origin||route.startsWith('/api/')&&req.headers['sec-fetch-site']==='cross-site'){send({error:'Same-origin localhost only'},403);return;}
       if(route==='/api/session'&&req.method==='GET'){send({token});return;}
       if(route.startsWith('/api/')&&!equal(req.headers['x-richaudio-token'],token)){send({error:'Session capability required'},403);return;}
+      if(passiveOnly&&route.startsWith('/api/')){
+        if(route==='/api/recordings'&&req.method==='GET'){send({recordings:[]});return;}
+        if(!['GET /api/status','GET /api/frame','GET /api/world-context','POST /api/passive','POST /api/service/stop'].includes(req.method+' '+route)){send({error:'Passive SoundMap accepts observations only'},403);return;}
+      }
       if(renderedReplay&&req.method==='POST'&&!['/api/replay/open','/api/replay/close'].includes(route)){send({error:'Rendered replay only'},403);return;}
       if((viewOnlyMap||viewOnly&&atlas)&&route.startsWith('/api/')&&!['GET /api/status','GET /api/frame','GET /api/world-context','POST /api/passive','POST /api/service/stop'].includes(req.method+' '+route)&&
        !(atlas&&req.method==='GET'&&['/api/atlas/index','/api/atlas/page','/api/atlas/coverage'].includes(route))&&
@@ -75,7 +81,7 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
       let value=null;
       if(req.method==='POST'&&route!=='/api/host/pcm'){
         if(!String(req.headers['content-type']).startsWith('application/json'))throw Error('JSON content type required');
-        value=JSON.parse((await body(req,route==='/api/telemetry'?LIMITS.telemetryBytes:LIMITS.frameBytes)).toString('utf8')||'{}');
+        value=JSON.parse((await body(req,passiveOnly?8192:route==='/api/telemetry'?LIMITS.telemetryBytes:LIMITS.frameBytes)).toString('utf8')||'{}');
       }
       if(route==='/api/status'&&req.method==='GET')send(status());
       else if(route==='/api/frame'&&req.method==='GET'){
@@ -111,6 +117,7 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
       }else if(route==='/api/telemetry'&&req.method==='POST'){
         const f=value.frame,g=value.geometry;
         if(!f||f.schemaVersion!==1||typeof f.sessionId!=='string'||f.sessionId.length>256||f.streamId!==undefined&&(typeof f.streamId!=='string'||f.streamId.length>128)||!Number.isSafeInteger(f.audioFrame)||f.audioFrame<0||!Number.isSafeInteger(f.sequence)||!Array.isArray(f.paths)||f.paths.length>512)throw Error('Telemetry schema/bounds');
+        if(f.liveVehicleVoices!==undefined&&!validLiveVehicleVoices(f.liveVehicleVoices,f.sources))throw Error('Invalid live vehicle voices');
         if(Buffer.byteLength(JSON.stringify(f))>SOUND_MAP_WIRE.frameBytes)throw Error('Telemetry frame byte budget');
         let geometrySize=0;if(g){const budget=geometryWireBudget(g);geometrySize=Buffer.byteLength(JSON.stringify(g));if(g.schemaVersion!==1||g.sessionId!==f.sessionId||typeof g.generation!=='string'||g.generation!==f.geometryGeneration||!Array.isArray(g.surfaces)||g.surfaces.length>budget.surfaces||geometrySize>budget.bytes)throw Error('Geometry schema/byte/surface bounds');}
         if(f.sessionId!==sessionId||(f.streamId??null)!==streamId){
@@ -186,18 +193,18 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
         const file=path.join(ui,relative);if(!fs.existsSync(file)||!fs.statSync(file).isFile()){send({error:'Not found'},404);return;}
         res.setHeader('Content-Type',({'.html':'text/html; charset=utf-8','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.svg':'image/svg+xml'})[path.extname(file)]??'application/octet-stream');fs.createReadStream(file).pipe(res);
       }else send({error:'Not found'},404);
-    }catch(error){stats.invalidUpdates++;recorder.event('diagnostic-failure',{route:String(req.url).slice(0,128),reason:error.message});send({error:error.message},400);}
+    }catch(error){stats.invalidUpdates++;recorder?.event('diagnostic-failure',{route:String(req.url).slice(0,128),reason:error.message});send({error:error.message},400);}
   });
   server.requestTimeout=3000;server.headersTimeout=3000;server.maxConnections=16;
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});boundPort=server.address().port;
   const descriptor={schemaVersion:1,url:'http://127.0.0.1:'+boundPort,token,ownerId};
   const descriptorFile=path.join(privateRoot,'service.json');if(fs.existsSync(descriptorFile)&&fs.lstatSync(descriptorFile).isSymbolicLink()){server.close();throw Error('Linked service descriptor rejected');}
   const temporary=path.join(privateRoot,'service-'+randomBytes(8).toString('hex')+'.tmp');fs.writeFileSync(temporary,JSON.stringify(descriptor),{flag:'wx'});fs.renameSync(temporary,descriptorFile);
-  const tick=setInterval(()=>{recorder.tick();if(stopping&&now()-stopping.at>1500){recorder.event('audio-tail-unconfirmed',{reason:'host-flush-timeout'});recorder.stop('host-flush-timeout');stopping=null;}},100);tick.unref();
+  const tick=recorder?setInterval(()=>{recorder.tick();if(stopping&&now()-stopping.at>1500){recorder.event('audio-tail-unconfirmed',{reason:'host-flush-timeout'});recorder.stop('host-flush-timeout');stopping=null;}},100):null;tick?.unref();
   const sourcePoll=operator?setInterval(refreshSource,15000):null;sourcePoll?.unref();
   let closing=null;
   const close=()=>closing??=(async()=>{
-    cacheWorld.clear('service-shutdown');clearInterval(tick);clearInterval(sourcePoll);recorder.stop('service-shutdown');
+    cacheWorld.clear('service-shutdown');clearInterval(tick);clearInterval(sourcePoll);recorder?.stop('service-shutdown');
     const [contextClosure]=await Promise.all([worldContext?.close(),new Promise(resolve=>server.close(resolve))]);
     const terminal={contextClosure:contextClosure??(atlas?{workerJoined:true,closedWorkers:0}:null),operatorMap:operator?.status()??null,worldAtlas:atlas?.status()??null,acceptedCameraSamples:passive.accepted,rendererFrames:stats.accepted};
     onClosed(terminal);
@@ -207,10 +214,11 @@ export async function startSoundMap({root=path.resolve('.'),port=17833,now=Date.
   return {server,descriptor,recorder,status,privateRoot,cacheWorld,close};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
-  let root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..'),port=17833,ownerId=null,installedContext=null,viewOnly=false,viewOnlyMap=false,mapStopAt=null,mapProofReceipt=null,mapProofSHA256=null,atlasFile=null,atlasSHA256=null,sourceReceipt=null,operatorMap=false,scopeFile=null,scopeSHA=null,sourceMonitor=null;
+  let root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..'),port=17833,ownerId=null,installedContext=null,viewOnly=false,viewOnlyMap=false,passiveOnly=false,mapStopAt=null,mapProofReceipt=null,mapProofSHA256=null,atlasFile=null,atlasSHA256=null,sourceReceipt=null,operatorMap=false,scopeFile=null,scopeSHA=null,sourceMonitor=null;
   for(let i=2;i<process.argv.length;i++){
     const option=process.argv[i];
     if(option==='--view-only'){viewOnly=true;continue;}
+    if(option==='--passive-only'){passiveOnly=true;continue;}
     if(option==='--view-only-map'){viewOnly=viewOnlyMap=true;continue;}
     if(option==='--operator-map'){operatorMap=true;continue;}
     const value=process.argv[++i];
@@ -239,7 +247,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
   }else if(operatorMap||scopeFile!==null||scopeSHA!==null||mapStopAt!==null||mapProofReceipt!==null||mapProofSHA256!==null)throw Error('Map qualification arguments require camera-only mode');
   const cutoff=performance.now()+mapBudget;
   if(Boolean(atlasFile)!==Boolean(atlasSHA256))throw Error('Specify both the private atlas and its SHA-256');
-  const service=await startSoundMap({root,port,ownerId,installedContext,viewOnly,viewOnlyMap,worldAtlas:atlasFile?{file:atlasFile,sha256:atlasSHA256}:null,sourceReceipt,sourceMonitor,onClosed:terminal=>{
+  const service=await startSoundMap({root,port,ownerId,installedContext,viewOnly,viewOnlyMap,passiveOnly,worldAtlas:atlasFile?{file:atlasFile,sha256:atlasSHA256}:null,sourceReceipt,sourceMonitor,onClosed:terminal=>{
     if(viewOnlyMap){
       if(terminal.contextClosure?.workerJoined!==true)process.exitCode=1;
       console.log(JSON.stringify({kind:'soundmap-view-only-terminal',...terminal}));

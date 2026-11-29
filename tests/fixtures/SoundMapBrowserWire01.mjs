@@ -10,5 +10,5 @@ async function load(url){
 }
 const model=await load(base+'/model.mjs');await model.link((specifier,parent)=>load(new URL(specifier,parent.identifier).href));await model.evaluate();
 const wire=modules.get(base+'/wire-limits.mjs');assert.ok(wire);assert.equal(wire.namespace.SOUND_MAP_WIRE.installedGeometryBytes,8*1024*1024);assert.equal(wire.namespace.geometryWireBudget({geometryProfile:'installed-static-workset01',observationModel:{kind:'conditional-installed-static-model'}}).surfaces,4096);
-assert.equal(model.namespace.clampFps(120),60);assert.ok(new model.namespace.VisualState());assert.deepEqual(requests.sort(),['/model.mjs','/wire-limits.mjs']);
+assert.equal(model.namespace.clampFps(120),60);assert.ok(new model.namespace.VisualState());assert.deepEqual(requests.sort(),['/model.mjs','/passive-vehicles.mjs','/wire-limits.mjs']);
 process.stdout.write(JSON.stringify({browserModulesEvaluated:true,requests,installedSurfaces:4096,nodeGlobalsProvided:false,gameRead:false,endpointOpened:false})+'\n');

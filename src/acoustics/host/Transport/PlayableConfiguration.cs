@@ -29,6 +29,7 @@ namespace RichAudio.Beacon.Transport {
   public int MaximumVehicleObservations {get{return CatalogueFleet?32:8;}}
   [DataMember(Name="outputSink",EmitDefaultValue=false)]public string OutputSink;
   internal bool DiscardEnvironmentalOutput {get{return OutputSink=="environment-observation";}}
+  [DataMember(Name="worldPreparationObservation",EmitDefaultValue=false)]public bool WorldPreparationObservation;
   [DataMember(Name="bindings",IsRequired=true)]public PlayableBinding[] Bindings;
   [DataMember(Name="eligible",IsRequired=true)]public PlayableModel[] Eligible;
   [DataMember(Name="playerManifest",IsRequired=true)]public string PlayerManifest;
@@ -39,6 +40,9 @@ namespace RichAudio.Beacon.Transport {
   [DataMember(Name="catalogSha256",IsRequired=true)]public string CatalogSha256;
   public string Root,Manifest;
   public static void ValidateIntegration(PlayableConfiguration c){
+   if(c.WorldPreparationObservation&&(c.Schema!=1||!c.Shvdne||!c.DiscardEnvironmentalOutput||c.LatencyProfile!="street-01"||
+    c.DemoProfile!=null||c.TransportValidationOnly||c.PowertrainVoice!=null||c.PowertrainVoicing!=null||c.PowertrainWorld))
+    throw new InvalidDataException("Silent world preparation requires the normal SHVDNE STREET-01 environment observation sink");
    if(c.TransportValidationOnly&&(!c.Shvdne||c.OutputSink!=null||c.DemoProfile!=null||c.LatencyProfile!=null||c.ContinuityPolicy!=null||c.VehicleSourcePolicy!=null))throw new InvalidDataException("Isolated SHVDNE transport validation required");
    if(c.Shvdne){
     if(c.IntegrationVersion!="1.1.0.6"||c.DemoProfile!=null||c.RphVersion!=null||

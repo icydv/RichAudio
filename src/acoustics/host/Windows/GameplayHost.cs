@@ -5,6 +5,7 @@ namespace RichAudio.Beacon.Windows {
  public sealed class GameplayHost {
   volatile bool stop,readerEnded,workerReady,shutdownRequested;volatile string failure,failureDetail,workerFailure;volatile string workerStatus;Process child;OwnedProcessJob nodeJob;NamedPipeServerStream pipe;
   sealed class PendingFrame {internal GameplayFrame Frame;internal long ReceivedQpc;}
+  volatile GameplayFrame sentMapObservation;
   PcmRing ring;GameplayLatencyProfile latencyProfile;GameplayCreditWindow creditWindow;readonly AutoResetEvent supervisorWake=new AutoResetEvent(false), writerWake=new AutoResetEvent(false);PendingFrame latest;int credits;long received,rejected,expired,frames,lastPcmTicks,lastSnapshotTicks;int started;
   long supersededSnapshots,controlDeliveryRows,pcmTimingRows,producerTimingRows,producerTimingRowsRejected,preparedSourceAtQpc,steadyWindowAtQpc;GameplayFixtureLatency fixtureLatency;GameplayFixtureCadence01 fixtureCadence;
   readonly object sync=new object();JavaScriptSerializer Json {get{return new JavaScriptSerializer{MaxJsonLength=65536,RecursionLimit=24};}}
@@ -28,12 +29,22 @@ namespace RichAudio.Beacon.Windows {
   void Fail(Exception e){failure=e.GetType().Name;failureDetail=e.Message;stop=true;WakeControlAndSupervisor();}
   void RequestShutdown(string reason){Interlocked.CompareExchange(ref stopReason,reason,null);shutdownRequested=true;WakeControlAndSupervisor();}
   void Record(string stage,string reason,object detail){if(config!=null&&(config.DiscardEnvironmentalOutput||config.TransportValidationOnly))GameplayLifecycle01.Record(directory,"host",session,stage,reason,detail);}
+  internal static int ClockedFleetCallbackFrames(string mode,bool discardEnvironmentalOutput){
+   if(mode!="--gameplay-fixture"||!discardEnvironmentalOutput||Environment.GetEnvironmentVariable("RICHAUDIO_CLOCKED_FLEET_EVIDENCE02")!="1")return 960;
+   string size=Environment.GetEnvironmentVariable("RICHAUDIO_CLOCKED_FLEET_CALLBACK_FRAMES");
+   if(size==null||size=="960")return 960;
+   if(size=="480")return 480;
+   throw new InvalidDataException("clocked fleet fixture callback must be 480 or 960 frames");
+  }
   int Execute(string[] args){
    if(args.Length!=8)return 2;fixture=args[0]=="--gameplay-fixture"||args[0]=="--powertrain-fixture";
    if(args[0]=="--powertrain-host"||args[0]=="--powertrain-fixture")powertrain=new PowertrainOutputGate();if(fixture)fixtureLatency=new GameplayFixtureLatency();int code=1;
    try{
     config=PlayableConfiguration.Load(args[1]);if(!String.Equals(PlayableConfiguration.Digest(args[1]),args[2],StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("playable manifest changed");
     if((config.PowertrainVoice!=null)!=(powertrain!=null))throw new InvalidDataException("Powertrain mode must match the explicit private manifest");
+    var route=fixture?GameplayPlaybackRoute.AuthoredFixture:powertrain!=null?GameplayPlaybackRoute.PrivatePowertrain:GameplayPlaybackRoute.Normal;
+    string playbackBlock=MountedWorldAudioGate.BlockReason(config,route);
+    if(playbackBlock!=null)throw new InvalidOperationException(playbackBlock);
     using(var self=Process.GetCurrentProcess())hostPid=self.Id;
     ownerId=int.Parse(args[3],CultureInfo.InvariantCulture);ownerStart=long.Parse(args[4],CultureInfo.InvariantCulture);session=args[5];pipeName=args[6];
     if(!System.Text.RegularExpressions.Regex.IsMatch(session,"\\A[a-f0-9]{32}\\z")||pipeName!="RichAudio.Playable01."+ownerId+"."+session)throw new InvalidDataException("owned gameplay endpoint");
@@ -49,6 +60,7 @@ namespace RichAudio.Beacon.Windows {
     if(config.DiscardEnvironmentalOutput||powertrain!=null)delivery=new GameplayDeliveryTrace01();
     if(powertrain!=null&&config.PowertrainWorld)powertrainPathTrace=new List<string>(512);
     latencyProfile=GameplayLatencyProfile.Resolve(config.LatencyProfile,powertrain!=null,config.PowertrainVoicing);ring=new PcmRing(latencyProfile.StartupBlocks,writerWake);creditWindow=new GameplayCreditWindow(latencyProfile);credits=latencyProfile.StartupBlocks;
+    fixtureCallbackFrames=ClockedFleetCallbackFrames(args[0],config.DiscardEnvironmentalOutput);
     if(fixture&&powertrain!=null){
      string callback=Environment.GetEnvironmentVariable("RICHAUDIO_POWERTRAIN_FIXTURE_CALLBACK_FRAMES");
      if(callback!=null&&callback!="960"&&callback!="480")throw new InvalidDataException("powertrain fixture callback must be 480 or 960 frames");
@@ -64,7 +76,7 @@ namespace RichAudio.Beacon.Windows {
        Environment.GetEnvironmentVariable("RICHAUDIO_CLOCKED_FLEET_EVIDENCE02")=="1")
      clockedOutput=new ClockedOutputCapture(int.Parse(captureLimit,CultureInfo.InvariantCulture),
       fixture&&Environment.GetEnvironmentVariable("RICHAUDIO_CLOCKED_PCM_WITNESS")=="1");
-    if(!fixture&&(!settings.RichAudioEnabled||settings.IntegrationMode!="experimental-additive"))throw new InvalidOperationException("stock fallback selected");
+    if(!fixture&&!config.WorldPreparationObservation&&(!settings.RichAudioEnabled||settings.IntegrationMode!="experimental-additive"))throw new InvalidOperationException("stock fallback selected");
     nodeJob=new OwnedProcessJob(1024);
     string producerArgs=Q(PlayableConfiguration.Inside(config.Root,"tools/Run-Gameplay.mjs"))+" --manifest "+Q(config.Manifest)+" --session "+session;
     // Keep startup-warmed synthesis bytecode through camera-only traversal and
@@ -116,12 +128,12 @@ namespace RichAudio.Beacon.Windows {
       if(delivery!=null)delivery.Supervisor.Add(GameplayDeliveryTrace01.Row("settings-start",-1,settingsAt));
       var s=AcousticSettingsStore.Load(config.Root,settingFile);
       if(delivery!=null)delivery.Supervisor.Add(GameplayDeliveryTrace01.Row("settings-done",-1,Stopwatch.GetTimestamp(),settingsAt));
-      if(fixtureLatency!=null)fixtureLatency.Progress("settings-done",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,0);lock(sync)settings=s;writerWake.Set();if(!s.RichAudioEnabled||s.IntegrationMode!="experimental-additive")RequestShutdown("settings-stock-fallback");}
+      if(fixtureLatency!=null)fixtureLatency.Progress("settings-done",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,0);lock(sync)settings=s;writerWake.Set();if(!config.WorldPreparationObservation&&(!s.RichAudioEnabled||s.IntegrationMode!="experimental-additive"))RequestShutdown("settings-stock-fallback");}
      if(shutdownRequested&&fadeAt<0){fadeAt=clock.ElapsedMilliseconds;shutdownFade.Begin(fadeAt,Interlocked.Read(ref ring.ConsumedFrames),ring.BufferedFrames);if(recording!=null)recording.Event("output-fade-request",Stopwatch.GetTimestamp(),new{bufferedFrames=ring.BufferedFrames,minimumMilliseconds=GameplayShutdownFade.MinimumMilliseconds,maximumMilliseconds=GameplayShutdownFade.MaximumMilliseconds});writerWake.Set();}
      if(fadeAt>=0&&(demo?shutdownFade.Complete(clock.ElapsedMilliseconds,Interlocked.Read(ref ring.ConsumedFrames)):clock.ElapsedMilliseconds-fadeAt>=120)){stop=true;break;}
      if(recording!=null&&!recording.Accepting){if(audio!=null)audio.OwnedRecorder=null;recordingFailure=recording.Snapshot.Reason??recording.Failure;recording.Dispose();lastRecordingMetrics=recording.Metrics();recording=null;}
-     if(powertrain==null&&clock.ElapsedMilliseconds-lastGeometry>=200){lastGeometry=clock.ElapsedMilliseconds;string file=Path.Combine(config.Root,".local","qualified-geometry.json");if(File.Exists(file)&&File.GetLastWriteTimeUtc(file)!=geometryModified){geometryModified=File.GetLastWriteTimeUtc(file);try{string value=AcousticSettingsStore.ReadBounded(file,131072);lock(sync)pendingGeometry=value;writerWake.Set();}catch(IOException){}}}
-     if(powertrain==null&&clock.ElapsedMilliseconds-lastStatus>=500){lastStatus=clock.ElapsedMilliseconds;if(fixtureLatency!=null)fixtureLatency.Progress("status-start",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,0);long statusAt=delivery==null?0:Stopwatch.GetTimestamp();if(delivery!=null)delivery.Supervisor.Add(GameplayDeliveryTrace01.Row("status-start",-1,statusAt));
+     if(powertrain==null&&!config.WorldPreparationObservation&&clock.ElapsedMilliseconds-lastGeometry>=200){lastGeometry=clock.ElapsedMilliseconds;string file=Path.Combine(config.Root,".local","qualified-geometry.json");if(File.Exists(file)&&File.GetLastWriteTimeUtc(file)!=geometryModified){geometryModified=File.GetLastWriteTimeUtc(file);try{string value=AcousticSettingsStore.ReadBounded(file,131072);lock(sync)pendingGeometry=value;writerWake.Set();}catch(IOException){}}}
+     if(powertrain==null&&clock.ElapsedMilliseconds-lastStatus>=(config.WorldPreparationObservation?200:500)){lastStatus=clock.ElapsedMilliseconds;if(fixtureLatency!=null)fixtureLatency.Progress("status-start",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,0);long statusAt=delivery==null?0:Stopwatch.GetTimestamp();if(delivery!=null)delivery.Supervisor.Add(GameplayDeliveryTrace01.Row("status-start",-1,statusAt));
       try{PublishStatus("running");}catch(IOException e){int nativeCode=e.HResult&0xffff;if(!config.DiscardEnvironmentalOutput||(nativeCode!=32&&nativeCode!=33))throw;}
       if(delivery!=null)delivery.Supervisor.Add(GameplayDeliveryTrace01.Row("status-done",-1,Stopwatch.GetTimestamp(),statusAt));
       if(fixtureLatency!=null)fixtureLatency.Progress("status-done",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,0);}
@@ -225,20 +237,35 @@ namespace RichAudio.Beacon.Windows {
    }
   }
   string pendingGeometry;
-  internal static string SettingsCommand(AcousticSettings current,bool shutdown){return new JavaScriptSerializer{MaxJsonLength=65536,RecursionLimit=24}.Serialize(new{type="settings",quality=current.Quality,acceleration=current.Acceleration,enabled=current.RichAudioEnabled&&!shutdown,volume=current.OutputLevel,reflections=current.EarlyReflections,mode=current.IntegrationMode,soundMapVisible=current.SoundMapVisible,airflowEnabled=current.AirflowEnabled,airflowLevel=current.AirflowLevel});}
+  internal static string SettingsCommand(AcousticSettings current,bool shutdown,bool includeRevision=false,bool worldPreparationObservation=false){
+   var command=new Dictionary<string,object>{{"type","settings"},{"quality",current.Quality},{"acceleration",current.Acceleration},
+    {"enabled",current.RichAudioEnabled&&!shutdown&&!worldPreparationObservation},{"volume",worldPreparationObservation?0:current.OutputLevel},{"reflections",current.EarlyReflections},
+    {"mode",worldPreparationObservation?"stock-fallback":current.IntegrationMode},{"soundMapVisible",current.SoundMapVisible},{"airflowEnabled",current.AirflowEnabled},{"airflowLevel",current.AirflowLevel}};
+   // Forced mute does not acknowledge the saved output preference.
+   if(includeRevision&&!shutdown&&!worldPreparationObservation)command["revision"]=current.Revision;
+   return new JavaScriptSerializer{MaxJsonLength=65536,RecursionLimit=24}.Serialize(command);
+  }
   // Credits belong to the existing control worker, independent of settings/status IO.
   void ReturnCredits01(){
    int returned=ring.TakeCredits(),n=creditWindow.Return(returned);
    if(delivery!=null&&returned>0)delivery.Control.Add(GameplayDeliveryTrace01.Row("credits-returned",creditBatch,Stopwatch.GetTimestamp(),0,0,returned,creditWindow.Retired,n,creditWindow.SourcePrepared?1:0));if(latencyProfile.Id!="baseline"&&creditWindow.Retired==latencyProfile.StartupBlocks-latencyProfile.ProducerBlocks&&steadyWindowAtQpc==0){steadyWindowAtQpc=Stopwatch.GetTimestamp();if(fixtureLatency!=null)fixtureLatency.EnterSteady(steadyWindowAtQpc);}if(n>0){if(fixtureLatency!=null)fixtureLatency.Progress("credits-returned",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,n);Interlocked.Add(ref credits,n);}}
-  void WriteControls(){try{AcousticSettings sent=null;bool sentShutdown=false;while(!stop){writerWake.WaitOne(20);if(stop)break;ReturnCredits01();int n=Interlocked.Exchange(ref credits,0);if(n>0&&fixtureLatency!=null)fixtureLatency.Progress("credits-sent",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,n);if(n>0){
+  void WriteControls(){try{AcousticSettings sent=null;bool sentShutdown=false;
+   bool worldPreparation=config.WorldPreparationObservation;
+   if(worldPreparation&&!stop){
+    // Put mute on the pipe before the first producer credit.
+    lock(sync)sent=settings;
+    child.StandardInput.WriteLine(SettingsCommand(sent,false,worldPreparationObservation:true));
+    child.StandardInput.Flush();
+   }
+   while(!stop){writerWake.WaitOne(20);if(stop)break;ReturnCredits01();int n=Interlocked.Exchange(ref credits,0);if(n>0&&fixtureLatency!=null)fixtureLatency.Progress("credits-sent",-1,Stopwatch.GetTimestamp(),0,ring.BufferedFrames,n);if(n>0){
     long id=++creditBatch;
     if(delivery!=null)delivery.Control.Add(GameplayDeliveryTrace01.Row("credit-write-start",id,Stopwatch.GetTimestamp(),0,0,ring.BufferedFrames,ring.PendingCredits,n,creditWindow.Retired));
     child.StandardInput.WriteLine("{\"type\":\"credit\",\"blocks\":"+n+(delivery==null?"":",\"deliveryId\":"+id)+"}");
     if(delivery!=null){issuedCredits+=n;delivery.Control.Add(GameplayDeliveryTrace01.Row("credit-write-return",id,Stopwatch.GetTimestamp(),0,0,ring.BufferedFrames,ring.PendingCredits,n,creditWindow.Retired));}
    }
-   AcousticSettings current;string geometry;lock(sync){current=settings;geometry=pendingGeometry;pendingGeometry=null;}if(sent==null||sent.Revision!=current.Revision||shutdownRequested&&!sentShutdown){sent=current;sentShutdown=shutdownRequested;child.StandardInput.WriteLine(SettingsCommand(current,sentShutdown));}
+   AcousticSettings current;string geometry;lock(sync){current=settings;geometry=pendingGeometry;pendingGeometry=null;}if(sent==null||sent.Revision!=current.Revision||shutdownRequested&&!sentShutdown){sent=current;sentShutdown=shutdownRequested;child.StandardInput.WriteLine(SettingsCommand(current,sentShutdown,powertrain==null,worldPreparation));}
    if(geometry!=null&&workerReady)child.StandardInput.WriteLine("{\"type\":\"geometry\",\"value\":"+geometry+"}");
-   var pending=workerReady?Interlocked.Exchange(ref latest,null):null;if(pending!=null){var frame=pending.Frame;long now=Stopwatch.GetTimestamp();double age=(now-frame.Listener.ObservationTicks)*1000d/Stopwatch.Frequency;bool leased=frame.ValidThroughTicks<=0||now<frame.ValidThroughTicks;if(age<=250&&leased){string payload=Encoding.UTF8.GetString(GameplayWire.Encode(frame,session));string remaining=frame.ValidThroughTicks>0?",\"validForMs\":"+((frame.ValidThroughTicks-now)*1000d/Stopwatch.Frequency).ToString("R",CultureInfo.InvariantCulture):"";long before=Stopwatch.GetTimestamp();child.StandardInput.WriteLine("{\"type\":\"snapshot\",\"ageMs\":"+age.ToString("R",CultureInfo.InvariantCulture)+remaining+",\"hostWriteBeforeQpc\":"+before+",\"hostQpcFrequency\":"+Stopwatch.Frequency+",\"frame\":"+payload+"}");child.StandardInput.Flush();long after=Stopwatch.GetTimestamp();var capture=recording;if(capture!=null&&Interlocked.Read(ref controlDeliveryRows)<2400){if(capture.Event("gameplay-control-delivery",before,new{listenerSequence=frame.Listener.Sequence,observationTicks=frame.Listener.ObservationTicks,receivedHostQpc=pending.ReceivedQpc,writeBeforeQpc=before,writeAfterQpc=after,qpcFrequency=Stopwatch.Frequency,observationAgeAtWriteMs=age,controlQueueResidenceMs=(before-pending.ReceivedQpc)*1000d/Stopwatch.Frequency,supersededSnapshots=Interlocked.Read(ref supersededSnapshots)}))Interlocked.Increment(ref controlDeliveryRows);}}else{Interlocked.Increment(ref expired);if(demo)shutdownRequested=true;}}
+   var pending=workerReady?Interlocked.Exchange(ref latest,null):null;if(pending!=null){var frame=pending.Frame;long now=Stopwatch.GetTimestamp();double age=(now-frame.Listener.ObservationTicks)*1000d/Stopwatch.Frequency;bool leased=frame.ValidThroughTicks<=0||now<frame.ValidThroughTicks;if(age<=250&&leased){string payload=Encoding.UTF8.GetString(GameplayWire.Encode(frame,session));string remaining=frame.ValidThroughTicks>0?",\"validForMs\":"+((frame.ValidThroughTicks-now)*1000d/Stopwatch.Frequency).ToString("R",CultureInfo.InvariantCulture):"";long before=Stopwatch.GetTimestamp();child.StandardInput.WriteLine("{\"type\":\"snapshot\",\"ageMs\":"+age.ToString("R",CultureInfo.InvariantCulture)+remaining+",\"hostWriteBeforeQpc\":"+before+",\"hostQpcFrequency\":"+Stopwatch.Frequency+",\"frame\":"+payload+"}");child.StandardInput.Flush();if(worldPreparation)sentMapObservation=frame;long after=Stopwatch.GetTimestamp();var capture=recording;if(capture!=null&&Interlocked.Read(ref controlDeliveryRows)<2400){if(capture.Event("gameplay-control-delivery",before,new{listenerSequence=frame.Listener.Sequence,observationTicks=frame.Listener.ObservationTicks,receivedHostQpc=pending.ReceivedQpc,writeBeforeQpc=before,writeAfterQpc=after,qpcFrequency=Stopwatch.Frequency,observationAgeAtWriteMs=age,controlQueueResidenceMs=(before-pending.ReceivedQpc)*1000d/Stopwatch.Frequency,supersededSnapshots=Interlocked.Read(ref supersededSnapshots)}))Interlocked.Increment(ref controlDeliveryRows);}}else{Interlocked.Increment(ref expired);if(demo)shutdownRequested=true;}}
    child.StandardInput.Flush();
    if(delivery!=null&&n>0)delivery.Control.Add(GameplayDeliveryTrace01.Row("control-flushed",creditBatch,Stopwatch.GetTimestamp()));
   }}catch(Exception e){if(!stop)Fail(e);}}
@@ -249,6 +276,7 @@ namespace RichAudio.Beacon.Windows {
     int n=BlockProtocol.ValidateHeader(h,sequence++);if(n!=512)throw new InvalidDataException("gameplay block size");
     if(delivery!=null)delivery.Pcm.Add(GameplayDeliveryTrace01.Row("pcm-header-read",blockSequence,Stopwatch.GetTimestamp()));
     if(!BlockProtocol.ReadExact(child.StandardOutput.BaseStream,payload,n*8))throw new EndOfStreamException();if(stop)continue;long readAfter=Stopwatch.GetTimestamp();
+    if(config.WorldPreparationObservation)foreach(byte value in payload)if(value!=0)throw new InvalidDataException("silent preparation returned nonzero PCM");
     if(delivery!=null)delivery.Payload(blockSequence,readBefore,readAfter,ring.BufferedFrames);
     var stamp=powertrain==null?null:powertrain.Rendered(tag);Buffer.BlockCopy(payload,0,samples,0,n*8);while(!stop&&!ring.TryWrite(samples,n,stamp,readAfter,blockSequence,tag))Thread.Sleep(1);long admitted=Stopwatch.GetTimestamp();
     if(delivery!=null&&!stop){
@@ -385,19 +413,70 @@ namespace RichAudio.Beacon.Windows {
     throw new IOException("Powertrain "+operation+" failed for "+file+" (Windows "+native+"): "+e.Message,e);
    }
   }
+  internal static bool AppliedSettingsMatch(object candidate,string session,long loadedRevision,long receivedBlocks){
+   var receipt=candidate as Dictionary<string,object>;object owner,revision,block;
+   if(receipt==null||!receipt.TryGetValue("session",out owner)||!Equals(owner,session)||
+    !receipt.TryGetValue("revision",out revision)||!(revision is int||revision is long)||
+    !receipt.TryGetValue("blockSequence",out block)||!(block is int||block is long))return false;
+   long applied=Convert.ToInt64(revision),sequence=Convert.ToInt64(block);
+   return applied>0&&applied<=loadedRevision&&sequence>=0&&sequence<=UInt32.MaxValue&&sequence<receivedBlocks;
+  }
+  static long MapReceiptNumber(Dictionary<string,object> receipt,string key){
+   object value;
+   return receipt.TryGetValue(key,out value)&&(value is int||value is long)?Convert.ToInt64(value):-1;
+  }
+  static bool MapReceiptUsesObservation(Dictionary<string,object> receipt,GameplayFrame sent,long now){
+   if(receipt==null||sent==null||!sent.Listener.Valid||sent.Listener.Paused||
+      now-sent.Listener.ObservationTicks>Stopwatch.Frequency/4||
+      (sent.ValidThroughTicks>0&&now>=sent.ValidThroughTicks)||
+      sent.WorldPreparationRevision!=MapReceiptNumber(receipt,"preparationRevision")||
+      sent.Listener.Generation!=MapReceiptNumber(receipt,"generation"))return false;
+   object epoch,manifest,catalogue;
+   return receipt.TryGetValue("epoch",out epoch)&&Equals(epoch,sent.WorldPreparationStartedUtc)&&
+    receipt.TryGetValue("manifestSha256",out manifest)&&Equals(manifest,sent.WorldPreparationManifestSha256)&&
+    receipt.TryGetValue("catalogueSha256",out catalogue)&&Equals(catalogue,sent.WorldPreparationCatalogueSha256);
+  }
+  internal static bool AppliedMapMatches(object candidate,string session,long receivedBlocks,long nowUnixMs){
+   var receipt=candidate as Dictionary<string,object>;
+   object owner,catalogue,manifest,epoch,mounted;
+   DateTimeOffset parsed;
+   if(receipt==null||!receipt.TryGetValue("session",out owner)||!Equals(owner,session)||
+      !receipt.TryGetValue("mountedWorldVerified",out mounted)||!Equals(mounted,false)||
+      !receipt.TryGetValue("catalogueSha256",out catalogue)||
+      !System.Text.RegularExpressions.Regex.IsMatch(catalogue as string??"",@"\A[a-f0-9]{64}\z")||
+      !receipt.TryGetValue("manifestSha256",out manifest)||
+      !System.Text.RegularExpressions.Regex.IsMatch(manifest as string??"",@"\A[a-f0-9]{64}\z")||
+      !receipt.TryGetValue("epoch",out epoch)||!(epoch is string)||((string)epoch).Length>40||
+      !((string)epoch).EndsWith("Z",StringComparison.Ordinal)||
+      !DateTimeOffset.TryParse((string)epoch,CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out parsed))
+    return false;
+   long sequence=MapReceiptNumber(receipt,"blockSequence"),expires=MapReceiptNumber(receipt,"validUntilUnixMs");
+   return sequence>=0&&sequence<=UInt32.MaxValue&&sequence<receivedBlocks&&receivedBlocks-sequence<=32&&
+    expires>nowUnixMs&&expires-nowUnixMs<=250&&MapReceiptNumber(receipt,"requestId")>0&&MapReceiptNumber(receipt,"preparationRevision")>0&&
+    MapReceiptNumber(receipt,"generation")>0&&MapReceiptNumber(receipt,"activeSurfaces")>0&&MapReceiptNumber(receipt,"reflectionPaths")>=0;
+  }
   void PublishStatus(string state){
    if(config.TransportValidationOnly){PublishTransportStatus(state);return;}
    AcousticSettings s;Dictionary<string,object> measured=null;lock(sync){s=settings;if(workerStatus!=null){var d=Json.DeserializeObject(workerStatus)as Dictionary<string,object>;object raw;if(d!=null&&d.TryGetValue("status",out raw))measured=raw as Dictionary<string,object>;}}
    var status=new Dictionary<string,object>{{"requestedQuality",s.Quality},{"activeQuality","performance"},{"pathBudget",12},{"requestedAcceleration",s.Acceleration},{"activeAcceleration","cpu"},{"gpuResultsApplied",0},{"qualityDeadlineMisses",0},{"droppedResults",0},{"settingsRevision",s.Revision},{"richAudioEnabled",s.RichAudioEnabled},{"outputLevel",s.OutputLevel},{"earlyReflections",s.EarlyReflections},{"integrationMode",s.IntegrationMode},{"fallbackReason","Conditional direct sound; no qualified collision coverage"}};
-   if(measured!=null)foreach(var kv in measured)status[kv.Key]=kv.Value;
+   if(measured!=null){
+    object applied;
+    if(measured.TryGetValue("appliedSettings",out applied)&&!AppliedSettingsMatch(applied,session,s.Revision,Interlocked.Read(ref received)))measured.Remove("appliedSettings");
+    if(measured.TryGetValue("appliedMap",out applied)&&(!config.WorldPreparationObservation||state!="running"||shutdownRequested||
+       !AppliedMapMatches(applied,session,Interlocked.Read(ref received),DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())||
+       !MapReceiptUsesObservation(applied as Dictionary<string,object>,sentMapObservation,Stopwatch.GetTimestamp())))
+     measured.Remove("appliedMap");
+    foreach(var kv in measured)status[kv.Key]=kv.Value;
+   }
+   status["settingsRevision"]=s.Revision;
    status["nativeUnderflowFrames"]=Interlocked.Read(ref ring.UnderflowFrames);status["nativeConsumedFrames"]=Interlocked.Read(ref ring.ConsumedFrames);status["hostMemoryBytes"]=Process.GetCurrentProcess().WorkingSet64;
    status["observationAgeMs"]=(Stopwatch.GetTimestamp()-Interlocked.Read(ref lastSnapshotTicks))*1000d/Stopwatch.Frequency;
    status["producerStartupBlocks"]=ring.GameplayPrefillBlocks;status["producerReserveMs"]=ring.SelectedGameplayReserveMilliseconds;status["bufferedFrames"]=ring.BufferedFrames;
-   var wrapper=new Dictionary<string,object>{{"schemaVersion",1},{"hostState",state},{"recordedAtUtc",DateTime.UtcNow.ToString("o")},{"status",status}};
+   var wrapper=new Dictionary<string,object>{{"schemaVersion",1},{"hostState",state},{"recordedAtUtc",DateTime.UtcNow.ToString("o")},{"session",session},{"hostPid",hostPid},{"status",status}};
    AcousticSettingsStore.WriteAtomic(config.Root,AcousticSettingsStore.StatusPath(AcousticSettingsStore.DefaultPath(config.Root)),Json.Serialize(wrapper),16384);
    var evidence=new Dictionary<string,object>{{"schema",1},{"hostState",state},{"fixture",fixture},{"endpointOpened",!fixture&&audio!=null&&audio.DeviceOpened},{"failure",failure},{"ownerPid",ownerId},{"hostPid",Process.GetCurrentProcess().Id},{"nodePid",childId},{"receivedBlocks",Interlocked.Read(ref received)},{"receivedSnapshots",Interlocked.Read(ref frames)},{"expiredSnapshots",Interlocked.Read(ref expired)},{"rejectedConnections",Interlocked.Read(ref rejected)},{"consumedFrames",Interlocked.Read(ref ring.ConsumedFrames)},{"underflowFrames",Interlocked.Read(ref ring.UnderflowFrames)},{"peak",ring.Peak},{"hostCpuMs",Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds},{"hostMemoryBytes",Process.GetCurrentProcess().WorkingSet64},{"fixtureCallbacks",Interlocked.Read(ref fixtureCallbacks)},{"fixtureStarted",Thread.VolatileRead(ref started)!=0},{"nativeSuppression",false},{"worker",measured}};
    evidence["outputSink"]=config.DiscardEnvironmentalOutput?"environment-observation":fixture?"authored-fixture":"wasapi";
-   evidence["publicationQpc"]=Stopwatch.GetTimestamp();evidence["publicationClockFrequency"]=Stopwatch.Frequency;evidence["session"]=session;evidence["firstUnderflowFrame"]=ring.FirstUnderflowFrame;evidence["failureDetail"]=failureDetail;evidence["workerFailure"]=workerFailure;evidence["audioError"]=audio==null?null:audio.Error;evidence["outputMetrics"]=audio==null?null:audio.Metrics();evidence["producerStartupBlocks"]=ring.GameplayPrefillBlocks;evidence["producerReserveMs"]=ring.SelectedGameplayReserveMilliseconds;evidence["bufferedFrames"]=ring.BufferedFrames;evidence["fixtureCallbackFrames"]=fixture?960:0;evidence["deviceFreeCallbackFrames"]=config.DiscardEnvironmentalOutput?960:0;evidence["sumSquares"]=ring.SumSquares;
+   evidence["publicationQpc"]=Stopwatch.GetTimestamp();evidence["publicationClockFrequency"]=Stopwatch.Frequency;evidence["session"]=session;evidence["firstUnderflowFrame"]=ring.FirstUnderflowFrame;evidence["failureDetail"]=failureDetail;evidence["workerFailure"]=workerFailure;evidence["audioError"]=audio==null?null:audio.Error;evidence["outputMetrics"]=audio==null?null:audio.Metrics();evidence["producerStartupBlocks"]=ring.GameplayPrefillBlocks;evidence["producerReserveMs"]=ring.SelectedGameplayReserveMilliseconds;evidence["bufferedFrames"]=ring.BufferedFrames;evidence["fixtureCallbackFrames"]=fixture?fixtureCallbackFrames:0;evidence["deviceFreeCallbackFrames"]=config.DiscardEnvironmentalOutput?fixtureCallbackFrames:0;evidence["sumSquares"]=ring.SumSquares;
    evidence["latencyDiagnostics"]=new{hostClockDomain="host-Stopwatch-QPC",qpcFrequency=Stopwatch.Frequency,controlDeliveryRows=Interlocked.Read(ref controlDeliveryRows),producerTimingRows=Interlocked.Read(ref producerTimingRows),producerTimingRowsRejected=Interlocked.Read(ref producerTimingRowsRejected),pcmTimingRows=Interlocked.Read(ref pcmTimingRows),supersededSnapshots=Interlocked.Read(ref supersededSnapshots),sampleEveryProducerBlocks=8,maximumProducerRows=1500,maximumControlRows=2400,ringDepthScope="Concurrent snapshot; not an atomic occupancy or speaker latency measurement"};
    if(config.DiscardEnvironmentalOutput){
     evidence["discardCadence"]=fixtureCadence==null?null:fixtureCadence.Snapshot();

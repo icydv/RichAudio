@@ -20,6 +20,8 @@ namespace RichAudio.Integration
         [DataMember(Name="maximumVehicles",IsRequired=true)] public int MaximumVehicles=16;
         [DataMember(Name="transportValidationOnly",EmitDefaultValue=false)] public bool TransportValidationOnly;
         [DataMember(Name="startupTiming02B",EmitDefaultValue=false)] public bool StartupTiming02B;
+        public bool ShouldCaptureObservations(bool soundMapRequested)
+        { return HostEnabled || WorldWarmupEnabled || !SoundMapEnabled || soundMapRequested; }
         public void Validate()
         {
             if(Schema!=1||SampleHz<1||SampleHz>20||MaximumVehicles<1||MaximumVehicles>32)

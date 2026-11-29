@@ -1,0 +1,45 @@
+{
+  "gameVersion": "1.0.1158.16",
+  "scriptHookV": "3889.0/1158.13",
+  "scriptHookVDotNetEnhanced": "1.1.0.6",
+  "apiAssemblyVersion": "3.9.0.0",
+  "node": "24.19.0",
+  "files": [
+    {
+      "file": "GTA5_Enhanced.exe",
+      "sha256": "b48e80f5fc899eb89e5dcc9f3b68e9551cc8dcfac78b2a940b207e569e9987ea"
+    },
+    {
+      "file": "dinput8.dll",
+      "sha256": "9fd9e02353b7d39fe07b9667f7ea2697229a7f2d0e7d389eb79eb212b1bb181d"
+    },
+    {
+      "file": "xinput1_4.dll",
+      "sha256": "a1a8bde409ed75d94a0439c37cf881bc354b13c2f8cd32e4bef3b10f308f1392"
+    },
+    {
+      "file": "ScriptHookV.dll",
+      "sha256": "126be57ca9dca00e471f9de611766009c900aad88f89ae6c2926ec62e5aaeb4f"
+    },
+    {
+      "file": "ScriptHookVDotNet.asi",
+      "sha256": "c702e54a7e806acb8bb21de807ff3747e6c24269ce71797aa81e21580d14a08e"
+    },
+    {
+      "file": "ScriptHookVDotNet2.dll",
+      "sha256": "1d4305d1ae206aee3096db28967c98e726c2af9da147da28a766967502f2dfd5"
+    },
+    {
+      "file": "ScriptHookVDotNet3.dll",
+      "sha256": "1e4d0bc4d34d05a6038fc87eede492d3dc4265522de473ec19cdf6746b5b0e48"
+    },
+    {
+      "file": "ScriptHookVDotNet.ini",
+      "sha256": "c9ecd8e277f8c7012793e8a2368700c71be626d3d270f0b68e6dba0aca53bb72"
+    },
+    {
+      "file": "MinHook.x64.dll",
+      "sha256": "033e55af8995c3b260e56de73daf99ff4a7ce2fcbe4b3872db2270678d8c6585"
+    }
+  ]
+}

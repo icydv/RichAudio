@@ -30,14 +30,16 @@ namespace RichAudio.Integration.Shvdne
         StartupTrace02B startupTrace;
         ShvdneMenu menu;
         PassiveSoundMapBridge soundMap;
-        WorldWarmupSupervisor world;
+        WorldMapSetupController world;
         object latestDiagnostic;
         int stopped,initialized;
         long nextSample,nextDiagnostic,ticks;
         string startup="loading";
         string stopReason;
+        string lastSoundMapState;
         string transportCommandState="passive";volatile bool transportArmed,transportRetired;long passiveBegan;
-        bool wasReady;
+        bool wasSampling;
+        bool pendingSoundMapOpen;
         ListenerState lastDiagnosticListener;
         readonly TimingSeries02 diagnosticSerialization=new TimingSeries02();
         public RichAudioScript()
@@ -47,6 +49,24 @@ namespace RichAudio.Integration.Shvdne
             AppDomain.CurrentDomain.DomainUnload+=OnDomainUnload;
             AppDomain.CurrentDomain.ProcessExit+=OnDomainUnload;
             new Thread(InitializeAndJournal){IsBackground=true,Name="RichAudio SHVDNE bootstrap"}.Start();
+        }
+        ShvdneMenu CreateMonolithMenu(string sidecar, bool nativeAudioOnly, Action openSoundMap)
+        {
+#if MONOLITH_RENDERER
+            var presenter=ShvdneMonolithPackage.Create(root);
+            var menuHost=host;
+            try {
+                var map=world;
+                return new ShvdneMenu(sidecar,presenter,nativeAudioOnly,openSoundMap,
+                    menuHost==null?null:menuHost.Session,menuHost==null?null:(Func<int>)(()=>menuHost.HostPid),
+                    ()=>map.Snapshot,map.RequestCheck,map.Request);
+            } catch {
+                presenter.Abort();
+                throw;
+            }
+#else
+            throw new InvalidDataException("Monolith presentation is unavailable in this SHVDNE build");
+#endif
         }
         void InitializeAndJournal()
         {
@@ -65,9 +85,16 @@ namespace RichAudio.Integration.Shvdne
                     }
                     // Construction and worker startup need no GTA API. Publish
                     // completed references before the initialization barrier.
-                    if(Volatile.Read(ref stopped)==0&&config.MenuEnabled)menu=new ShvdneMenu(links.MenuPath);
-                    if(Volatile.Read(ref stopped)==0&&config.SoundMapEnabled){soundMap=new PassiveSoundMapBridge(links.MenuPath,true);soundMap.Start();}
-                    if(Volatile.Read(ref stopped)==0&&config.WorldWarmupEnabled){world=new WorldWarmupSupervisor();world.Start(Path.Combine(root,"world-warmup.json"),game);}
+                    bool nativeAudioOnly=!config.HostEnabled;
+                    if(Volatile.Read(ref stopped)==0&&config.SoundMapEnabled){
+                        soundMap=new PassiveSoundMapBridge(links.MenuPath,useSavedVisibility:!nativeAudioOnly,openOnRequest:nativeAudioOnly);
+                        soundMap.Start();
+                    }
+                    if(Volatile.Read(ref stopped)==0&&config.MenuEnabled){
+                        Action openSoundMap=nativeAudioOnly&&soundMap!=null?(Action)(()=>pendingSoundMapOpen=true):null;
+                        world=new WorldMapSetupController(Path.Combine(root,"world-warmup.json"),game,nativeAudioOnly);
+                        menu=CreateMonolithMenu(links.MenuPath,nativeAudioOnly,openSoundMap);
+                    }
                 }
                 if(config.Enabled&&config.StartupTiming02B){startupTrace=new StartupTrace02B();transportCommandState="diagnostic-disarmed";startupTrace.BootstrapReadyQpc=Stopwatch.GetTimestamp();}
                 configuration=config;startup=config.Enabled?"ready":"disabled";Volatile.Write(ref initialized,1);
@@ -91,7 +118,12 @@ namespace RichAudio.Integration.Shvdne
                     }
                 }
             }catch(ThreadAbortException){throw;}
-            catch(Exception e){startup="bootstrap-failed:"+e.GetType().Name;Volatile.Write(ref initialized,-1);Stop("bootstrap-failed");}
+            catch(Exception e){
+                startup="bootstrap-failed:"+e.GetType().Name;Volatile.Write(ref initialized,-1);Stop("bootstrap-failed");
+                try{WriteDiagnostic(new JavaScriptSerializer{MaxJsonLength=65536},new{schema=1,session=observationSession,state="bootstrap-failed",exception=e.GetType().Name});}
+                catch(ThreadAbortException){throw;}
+                catch(Exception){} // The worker may have failed because its state directory is unavailable.
+            }
             finally{
                 // Recheck late-created resources even if Stop raced bootstrap.
                 if(menu!=null)menu.Stop();
@@ -130,13 +162,31 @@ namespace RichAudio.Integration.Shvdne
                 ticks++;bool ready=source.StoryReady;
                 if(host!=null)host.SetStoryReady(ready);if(ready&&passiveBegan==0)Interlocked.CompareExchange(ref passiveBegan,Stopwatch.GetTimestamp(),0);
                 if(soundMap!=null)soundMap.SetStoryReady(ready);
-                if(wasReady&&!ready)sampler.Invalidate();wasReady=ready;
-                if(!ready)lastDiagnosticListener=null;
                 if(menu!=null)menu.Tick(ready);
+                if(!ready)pendingSoundMapOpen=false;
+                if(pendingSoundMapOpen&&!menu.CapturesInput){pendingSoundMapOpen=false;soundMap.RequestOpen();}
+                if(soundMap!=null&&!configuration.HostEnabled&&ready&&(menu==null||!menu.CapturesInput))ShowSoundMapStatus();
+                bool mapDemand=soundMap!=null&&soundMap.WantsObservations;
+                bool preparingWorld=world!=null&&world.Snapshot.Stage==RichAudio.Settings.InGame.MapSetupStage.Working;
+                bool shouldSample=ready&&(configuration.ShouldCaptureObservations(mapDemand)||preparingWorld);
+                if(wasSampling&&!shouldSample)sampler.Invalidate();
+                wasSampling=shouldSample;
+                if(!shouldSample){
+                    lastDiagnosticListener=null;
+                    if(!configuration.ShouldCaptureObservations(false)&&!preparingWorld)nextSample=0;
+                }
                 long now=Stopwatch.GetTimestamp();
-                if(ready&&now>=nextSample){
+                if(shouldSample&&now>=nextSample){
                     nextSample=sampler.Timing.Due(now,nextSample,Stopwatch.Frequency/configuration.SampleHz);
-                    sampler.WorldPreparationStartedUtc=world==null?null:world.StartedUtc;
+                    // A verified disk epoch is visible only to the muted cache
+                    // consumer. It cannot authorize physical game output.
+                    var playable=host==null?null:host.Configuration;
+                    var cache=world!=null&&playable!=null&&playable.WorldPreparationObservation?world.VerifiedCache:null;
+                    sampler.WorldPreparationStartedUtc=cache==null?null:cache.Epoch;
+                    sampler.WorldPreparationManifestSha256=cache==null?null:cache.ManifestSha256;
+                    sampler.WorldPreparationCatalogueSha256=cache==null?null:cache.CatalogueSha256;
+                    sampler.WorldPreparationRevision=cache==null?0:cache.Revision;
+                    sampler.IncludeNearbyVehicles=mapDemand&&!configuration.HostEnabled;
                     var frame=sampler.Capture();
                     // Plain copied listener state already acquired by the sampler.
                     // Keep host-disabled smoke observations independently reviewable.
@@ -144,26 +194,46 @@ namespace RichAudio.Integration.Shvdne
                     if(frame!=null){
                         if(host!=null&&!configuration.StartupTiming02B&&(!configuration.TransportValidationOnly||transportArmed))host.Publish(frame);
                         if(world!=null)world.OfferInitialObservation01(frame.Session,frame.Listener.Sequence,frame.Listener.Generation,frame.Listener.ObservationTicks,frame.Listener.ClockFrequency,frame.Listener.Position);
-                        if(soundMap!=null){var l=frame.Listener;var i=frame.CameraInteriorReadback;
+                        if(mapDemand){var l=frame.Listener;var i=frame.CameraInteriorReadback;
+                            PassiveNearbyVehicle[] nearby=null;
+                            if(sampler.IncludeNearbyVehicles){
+                                var observations=sampler.LastNearbyVehicles;
+                                nearby=new PassiveNearbyVehicle[observations.Length];
+                                for(int n=0;n<nearby.Length;n++){
+                                    var vehicle=observations[n];
+                                    nearby[n]=new PassiveNearbyVehicle{Model=vehicle.Model,Position=vehicle.Position,PlayerDriver=vehicle.PlayerDriver,ObservationTicks=vehicle.ObservationTicks};
+                                }
+                            }
                             soundMap.Publish(new PassiveCameraSample{Sequence=l.Sequence,Generation=l.Generation,ObservationTicks=l.ObservationTicks,
                                 ObservedAtUnixMs=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds-(long)((Stopwatch.GetTimestamp()-l.ObservationTicks)*1000d/Stopwatch.Frequency),
                                 Position=l.Position,Forward=l.Forward,Up=l.Up,Velocity=l.Velocity,Valid=l.Valid,Reason=l.Reason,
                                 InteriorOutcome=i==null?null:i.Outcome,InteriorProxy=i==null?null:i.Proxy,InteriorReady=i==null?null:i.Ready,
-                                InteriorArchetype=i==null?null:i.Archetype,InteriorOrigin=i==null?null:i.Origin});
+                                InteriorArchetype=i==null?null:i.Archetype,InteriorOrigin=i==null?null:i.Origin,NearbyVehicles=nearby});
                         }
                     }
                 }
                 if(now>=nextDiagnostic){nextDiagnostic=now+Stopwatch.Frequency;
                     QueueDiagnostic(new{schema=1,session=observationSession,ticks=ticks,state=startup,storyReady=ready,
                         playerPedHandle=source.LastReadyPlayerPedHandle,listener=lastDiagnosticListener,
-                        observationStatus=sampler.LastStatus,observations=sampler.LastObservations,captures=sampler.Captures,
+                        observationStatus=ready&&!shouldSample?"soundmap-idle":sampler.LastStatus,observations=sampler.LastObservations,captures=sampler.Captures,
                         missingOperatingPoints=sampler.MissingOperatingPoints,retirements=sampler.Retirements,getterFailures=sampler.GetterFailures,
                         maximumObservationMs=sampler.MaximumObservationMs,hostState=host==null?"disabled":host.State,hostPid=host==null?0:host.HostPid,
+                        soundMapState=soundMap==null?"disabled":soundMap.Diagnostic,
                         nativeAudioOwnership=false,exactBuildQualified=false});
                 }
             }catch(ThreadAbortException){throw;}
             catch(Exception e){QueueDiagnostic(new{schema=1,session=observationSession,state="callback-failed",exception=e.GetType().Name});Stop("callback-failed");}
             finally{var measured=sampler;if(measured!=null)measured.Timing.Tick.Add(ObservationTiming02.Ms(Stopwatch.GetTimestamp()-tickBegan));}
+        }
+        void ShowSoundMapStatus()
+        {
+            string status=soundMap.Diagnostic;
+            if(status==lastSoundMapState)return;
+            lastSoundMapState=status;
+            if(status=="connected-window-unavailable")
+                GTA.UI.Screen.ShowSubtitle("SoundMap could not find Edge or Chrome.",3500);
+            else if(status=="owned-service-start-failed"||status=="service-unavailable"||status.StartsWith("passive-open-failed-",StringComparison.Ordinal)||status.StartsWith("passive-failed-",StringComparison.Ordinal))
+                GTA.UI.Screen.ShowSubtitle("SoundMap could not open. Check the local session log.",3500);
         }
         bool PassiveGateReady(){var s=sampler;long began=Interlocked.Read(ref passiveBegan);var l=lastDiagnosticListener;return s!=null&&began>0&&ShvdneHostController.PassiveTimingGate02(Stopwatch.GetTimestamp()-began,s.Timing.Batch.Count,s.Timing.Batch.Over10,s.Timing.Tick.Over10,s.GetterFailures,l!=null&&l.Valid&&!l.Paused,s.Timing.MissedIntervals);}
         void CheckTransportCommand(JavaScriptSerializer serializer){

@@ -6,6 +6,7 @@ export const streetPreparationFiles01=Object.freeze([
  'tools/Resolve-InstalledGameCache.ps1','tools/Export-InstalledCollision.ps1',
  'tools/Prepare-InstalledCollisionWorld.ps1','src/acoustics/startup/InstalledCatalog.psm1',
  'src/acoustics/startup/CatalogLifecycle.psm1','src/acoustics/startup/CodeWalkerInitialization01.psm1',
+ 'src/acoustics/startup/CodeWalkerPlacementCompletion01.psm1',
  'src/acoustics/integration/PreparationCoordinator.psm1','src/acoustics/world/CodeWalkerCollisionAdapter.cs',
  'tools/playable/WorldPreparation01.psm1','third_party/codewalker08/SharpDX.LICENSE',
 ]);

@@ -16,6 +16,7 @@ test('fleet startup exercises finite reflected paths without consuming real PCM 
  assert.equal(child.stdout,'');
  const ready=child.stderr.trim().split('\n').map(line=>JSON.parse(line)).find(row=>row.type==='gameplay-ready');
  assert.equal(ready.normalControlWarmup.authoredSourceBlocks,200);
+ assert.equal(ready.normalControlWarmup.silentBlocks,2);
  assert.equal(ready.normalControlWarmup.highestReflectionOrder,3);
  assert.ok(ready.normalControlWarmup.maximumReflectedPaths>=5);
  assert.equal(ready.normalControlWarmup.actualSourceFramesAdvanced,0);
@@ -34,9 +35,9 @@ test('stop received while the main credit render awaits completion prevents post
    // One pipe write produces consecutive readline events. The real async
    // render has already started at credit, and stop runs before its await
    // continuation. This uses the real CPU backend, never a timer/mock delay.
-   child.stdin.end('{"type":"credit","blocks":1}\n{"type":"stop"}\n');
+   child.stdin.end('{"type":"settings","quality":"balanced","acceleration":"cpu","enabled":true,"volume":1,"reflections":true,"mode":"experimental-additive","revision":19}\n{"type":"credit","blocks":1}\n{"type":"stop"}\n');
   }}catch(error){reject(error);}}});
-  child.once('exit',(code,signal)=>{clearTimeout(timeout);const receipt={schema:1,ready,code,signal,pcmBytesAfterStop:bytes,rows,mainSHA256:sha(fs.readFileSync(path.join(root,'tools/Run-Gameplay.mjs'))),originalFixtureOnly:true,gameLaunched:false,endpointOpened:false};fs.writeFileSync(path.join(folder,'stop-boundary-receipt.json'),JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});try{assert.equal(code,0,JSON.stringify(rows));assert.equal(ready,true);assert.equal(bytes,0,'a completed async render cannot publish PCM after stop');assert.ok(rows.some(r=>r.type==='installed-world-worker-closed'&&r.workerJoined===true),'the actual derived cache worker joins');resolve();}catch(error){reject(error);}});
+  child.once('exit',(code,signal)=>{clearTimeout(timeout);const receipt={schema:1,ready,code,signal,pcmBytesAfterStop:bytes,rows,mainSHA256:sha(fs.readFileSync(path.join(root,'tools/Run-Gameplay.mjs'))),originalFixtureOnly:true,gameLaunched:false,endpointOpened:false};fs.writeFileSync(path.join(folder,'stop-boundary-receipt.json'),JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});try{assert.equal(code,0,JSON.stringify(rows));assert.equal(ready,true);assert.equal(bytes,0,'a completed async render cannot publish PCM after stop');assert.equal(rows.some(r=>r.status?.appliedSettings),false,'a preempted render cannot acknowledge settings');assert.ok(rows.some(r=>r.type==='installed-world-worker-closed'&&r.workerJoined===true),'the actual derived cache worker joins');resolve();}catch(error){reject(error);}});
  });}finally{if(child.exitCode===null&&child.signalCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve));}}
 });
 function csharpSettings(folder){
@@ -45,8 +46,9 @@ function csharpSettings(folder){
  const sources=sourceFolders.flatMap(dir=>fs.readdirSync(path.join(root,dir)).filter(f=>f.endsWith('.cs')).map(f=>path.join(root,dir,f))).concat(['GeometryObservation.cs','SurfaceAcquisition.cs','DiagnosticTile.cs'].map(f=>path.join(root,'src/acoustics/observation',f)),path.join(root,'tests/host/TestStreetSettingsWire01.cs'));
  const compile=spawnSync(compiler,['/nologo','/optimize+','/warnaserror+','/unsafe+','/platform:x64','/target:exe','/define:STATE_TRANSPORT,GEOMETRY_LIVE','/r:System.Web.Extensions.dll','/r:System.Runtime.Serialization.dll','/main:TestStreetSettingsWire01','/out:'+exe,...sources],{cwd:root,encoding:'utf8',timeout:20000,windowsHide:true});assert.equal(compile.status,0,compile.stdout+compile.stderr);
  const result=spawnSync(exe,[folder],{cwd:root,encoding:'utf8',timeout:10000,windowsHide:true});assert.equal(result.status,0,result.stdout+result.stderr);
- const lines=result.stdout.trim().split(/\r?\n/);assert.equal(lines.length,2);const current=JSON.parse(lines[0]),shutdown=JSON.parse(lines[1]);assert.equal(current.airflowEnabled,true);assert.equal(current.airflowLevel,.4);assert.equal(shutdown.enabled,false);assert.equal(shutdown.airflowEnabled,true);
- return {currentLine:lines[0],current,shutdown,executableSha256:sha(fs.readFileSync(exe)),hostSourceSha256:sha(fs.readFileSync(path.join(root,'src/acoustics/host/Windows/GameplayHost.cs')))};
+ const lines=result.stdout.trim().split(/\r?\n/);assert.equal(lines.length,3);const [current,shutdown,versioned]=lines.map(line=>JSON.parse(line));assert.equal(current.airflowEnabled,true);assert.equal(current.airflowLevel,.4);assert.equal(shutdown.enabled,false);assert.equal(shutdown.airflowEnabled,true);
+ assert.equal(current.revision,undefined);assert.equal(shutdown.revision,undefined);assert.deepEqual(versioned,{...current,revision:1});
+ return {currentLine:lines[0],current,shutdown,versioned,versionedLine:lines[2],executableSha256:sha(fs.readFileSync(exe)),hostSourceSha256:sha(fs.readFileSync(path.join(root,'src/acoustics/host/Windows/GameplayHost.cs')))};
 }
 async function runOriginalWorker(folder,settingsLine,{attachment=true,demoProfile=null,latencyProfile=null,dismount=false}={}){
  const pkg=writeOriginalGameplayPackageStreet01(folder,{demoProfile,latencyProfile}),child=spawn(process.execPath,[path.join(root,'tools/Run-Gameplay.mjs'),'--manifest',pkg.manifest,'--session',session],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
@@ -68,7 +70,9 @@ async function runOriginalWorker(folder,settingsLine,{attachment=true,demoProfil
 }
 test('actual persisted C# settings command reaches the main worker, with conservative attachment and continuity defaults',{skip:process.platform!=='win32',timeout:45000},async t=>{
  const folder=path.join(privateRoot,randomUUID());fs.mkdirSync(folder,{recursive:true});const wire=csharpSettings(folder);fs.writeFileSync(path.join(folder,'settings-wire-receipt.json'),JSON.stringify(wire,null,2)+'\n',{flag:'wx'});
- const attached=await runOriginalWorker(path.join(folder,'attached'),wire.currentLine),legacy=await runOriginalWorker(path.join(folder,'legacy-no-attachment'),wire.currentLine,{attachment:false}),closed=await runOriginalWorker(path.join(folder,'closed-demo-profile'),wire.currentLine,{demoProfile:'PLAYABLE-13'}),street=await runOriginalWorker(path.join(folder,'street-profile'),wire.currentLine,{latencyProfile:'street-01',dismount:true});
+ const attached=await runOriginalWorker(path.join(folder,'attached'),wire.versionedLine),legacy=await runOriginalWorker(path.join(folder,'legacy-no-attachment'),wire.currentLine,{attachment:false}),closed=await runOriginalWorker(path.join(folder,'closed-demo-profile'),wire.currentLine,{demoProfile:'PLAYABLE-13'}),street=await runOriginalWorker(path.join(folder,'street-profile'),wire.currentLine,{latencyProfile:'street-01',dismount:true});
+ assert.ok(attached.statuses.some(s=>s.appliedSettings?.session===session&&s.appliedSettings.revision===1&&s.appliedSettings.blockSequence===0));
+ assert.ok(legacy.statuses.every(s=>!s.appliedSettings));
  assert.ok(attached.statuses.some(s=>s.arrivals===1));assert.equal(attached.ready.installedWorldQualified,false);assert.equal(legacy.ready.nativeSuppression,false);assert.equal(closed.ready.featureProfile,'STREET-01-main');assert.equal(street.latencyProfile,'street-01');
  t.diagnostic('Original-only worker receipts: '+folder);
 });

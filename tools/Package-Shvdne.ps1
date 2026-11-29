@@ -1,8 +1,14 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$BuildReceipt,[string]$RetainedManifest='',[string]$OutputRoot='')
+param([Parameter(Mandatory)][string]$BuildReceipt,[string]$RetainedManifest='',[string]$OutputRoot='',
+    [string]$WorldPreparationManifest='', [string]$WorldPreparationManifestSha256='',
+    [string]$WorldCodeWalkerRoot='', [string]$WorldPowerShellPath='', [string]$WorldPowerShellSha256='',
+    [switch]$WorldInstaller, [switch]$MonolithMapGate, [switch]$PassiveSoundMap)
 $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
+if(($MonolithMapGate -and !$WorldInstaller) -or ($PassiveSoundMap -and !$MonolithMapGate)){
+    throw 'Select the private world installer and Monolith map gate explicitly before adding passive SoundMap.'
+}
 function Hash([string]$p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()}
 function NoLinks([string]$p){for($at=[IO.Path]::GetFullPath($p);$at;$at=[IO.Path]::GetDirectoryName($at)){if((Test-Path -LiteralPath $at)-and((Get-Item -LiteralPath $at -Force).Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Linked package path rejected.'}}}
 function Inside([string]$root,[string]$relative){if([IO.Path]::IsPathRooted($relative)){throw 'Relative payload path required.'};$path=[IO.Path]::GetFullPath((Join-Path $root $relative));if(!$path.StartsWith($root.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Payload escaped package.'};NoLinks $path;return $path}
@@ -23,6 +29,16 @@ function VerifiedBinary([string]$name,[string]$declared){
 }
 $verifiedIntegration=VerifiedBinary 'RichAudio.Shvdne.dll' $build.integration
 $verifiedHost=VerifiedBinary 'RichAudio.Acoustics.Host.exe' $build.host
+$monolithSourceCommit=if($build.PSObject.Properties['monolithSourceCommit']){$build.monolithSourceCommit}else{$null}
+$monolithPins=@($build.outputs | Where-Object file -CLike 'monolith/*')
+if($monolithSourceCommit){
+    . (Join-Path $PSScriptRoot 'Shvdne-MonolithAssets.ps1')
+    $expectedMonolith=@(Get-ShvdneMonolithFiles | ForEach-Object {'monolith/'+$_})
+    if($monolithSourceCommit -cne $build.baseCommit -or $monolithSourceCommit -cne (& git -C $repo rev-parse HEAD) -or $monolithPins.Count -ne $expectedMonolith.Count -or
+       (Compare-Object -ReferenceObject $expectedMonolith -DifferenceObject @($monolithPins.file) -CaseSensitive)){
+        throw 'Monolith output files differ from the reviewed renderer and dependency set.'
+    }
+}elseif($monolithPins.Count){throw 'Monolith outputs require the reviewed renderer source identity.'}
 $configPath=Join-Path $repo 'config/shvdne/integration.json'
 $configPins=@($build.sources|Where-Object {$_.path-ceq'config/shvdne/integration.json'})
 if($configPins.Count-ne1-or(Hash $configPath)-cne$configPins[0].sha256){throw 'Integration configuration differs from the build-bound source.'}
@@ -35,10 +51,51 @@ if(!$OutputRoot){$OutputRoot=Join-Path $repo ('.local/migration-shvdne-01/packag
 $output=[IO.Path]::GetFullPath($OutputRoot);$allowed=[IO.Path]::GetFullPath((Join-Path $repo '.local/migration-shvdne-01'))+'\'
 if(!$output.StartsWith($allowed,[StringComparison]::OrdinalIgnoreCase)-or(Test-Path -LiteralPath $output)){throw 'Fresh private migration package required; game installation is never written.'}
 NoLinks $output
+$worldPlan=$null;$worldStaging=$null
+if($WorldPreparationManifest -or $WorldPreparationManifestSha256 -or $WorldCodeWalkerRoot -or $WorldPowerShellPath -or $WorldPowerShellSha256){
+    Import-Module (Join-Path $PSScriptRoot 'playable/WorldPreparation01.psm1') -Force
+    . (Join-Path $PSScriptRoot 'Shvdne-WorldWorkspace.ps1')
+    $worldPlan=Get-ShvdneWorldWorkspacePlan $WorldPreparationManifest $WorldPreparationManifestSha256 $WorldCodeWalkerRoot $WorldPowerShellPath $WorldPowerShellSha256 $output
+}
+if($WorldInstaller -and (!$worldPlan -or !$monolithSourceCommit -or $RetainedManifest)){
+    throw 'The dormant world installer requires a Monolith build and its world plan.'
+}
+if($WorldInstaller){
+    $qualification=Join-Path $PSScriptRoot 'qualification'
+    $prerequisites=Get-Content -LiteralPath (Join-Path $qualification 'prerequisites.json') -Raw|ConvertFrom-Json
+    $pinnedGame=$prerequisites.files|Where-Object file -CEQ 'GTA5_Enhanced.exe'
+    if($worldPlan.manifest.gameSha256 -ine $pinnedGame.sha256){throw 'The world installer must target the exact reviewed Enhanced executable.'}
+}
+if($MonolithMapGate){
+    if($build.probe -or $build.baseCommit -cne (& git -C $repo rev-parse HEAD)){
+        throw 'The private Monolith map gate requires a current source-bound build without a profile probe.'
+    }
+    foreach($pin in $build.sources){
+        if((Hash (Inside $repo $pin.path)) -cne $pin.sha256){throw 'The private Monolith map gate build source differs.'}
+    }
+    $gateHelper='MonolithMapGate01.psm1'
+    Import-Module (Join-Path $qualification $gateHelper) -Force
+    foreach($pin in Get-MonolithMapGateRuntimePins01){
+        $source=@($worldPlan.pins|Where-Object file -CEQ $pin.file)
+        if($source.Count -ne 1 -or $source[0].sha256 -cne $pin.sha256){
+            throw 'The private map gate needs the approved Node executable and licence in its world workspace.'
+        }
+    }
+    $candidateConfig.enabled=$true
+    $candidateConfig.soundMapEnabled=[bool]$PassiveSoundMap
+}
 $scripts=Join-Path $output 'scripts';$integration=Join-Path $scripts 'RichAudio';$payload=Join-Path $integration 'payload'
 [IO.Directory]::CreateDirectory($payload)|Out-Null
 CopyNew $verifiedIntegration (Join-Path $scripts 'RichAudio.Shvdne.dll')
-CopyNew $configPath (Join-Path $integration 'integration.json')
+if($MonolithMapGate){
+    WriteJson (Join-Path $integration 'integration.json') $candidateConfig
+    [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),'Private settings workspace for the Monolith map setup gate.')
+}else{CopyNew $configPath (Join-Path $integration 'integration.json')}
+foreach($pin in $monolithPins){
+    $target=Inside $integration $pin.file
+    CopyNew (Inside $built $pin.file) $target
+    if((Hash $target)-cne$pin.sha256){throw 'Copied Monolith dependency differs from the build receipt.'}
+}
 $manifest=$null;$retainedHash=$null
 if($RetainedManifest){
     NoLinks $RetainedManifest;$RetainedManifest=[IO.Path]::GetFullPath($RetainedManifest);$retainedHash=Hash $RetainedManifest
@@ -56,16 +113,67 @@ if($RetainedManifest){
     foreach($p in $old.PSObject.Properties){if($p.Name-notin@('bindings','rphVersion','integrationFramework','integrationVersion','integrationAssemblySha256')){$manifest[$p.Name]=$p.Value}}
     $manifest.integrationFramework='shvdne';$manifest.integrationVersion='1.1.0.6';$manifest.integrationAssemblySha256=$build.apiSha256
 }
-CopyNew $verifiedHost (Join-Path $payload 'runtime/RichAudio.Acoustics.Host.exe')
-$modules=@(Get-ChildItem -LiteralPath (Join-Path $repo 'src/acoustics') -Recurse -File -Filter '*.mjs')+@(Get-Item -LiteralPath (Join-Path $repo 'tools/Run-Gameplay.mjs'))+@(Get-ChildItem -LiteralPath (Join-Path $repo 'tools/soundmap') -Recurse -File)
-$modules+=@('config/vehicle-loudness-policy.json','tools/acoustics-06-scenes.mjs','tools/acoustics-08-2-scenes.mjs','tests/fixtures/acoustics-scenes.mjs')|ForEach-Object{Get-Item -LiteralPath (Join-Path $repo $_)}
-foreach($module in $modules){$relative=[IO.Path]::GetRelativePath($repo,$module.FullName);CopyNew $module.FullName (Inside $payload $relative)}
+if(!$WorldInstaller){CopyNew $verifiedHost (Join-Path $payload 'runtime/RichAudio.Acoustics.Host.exe')}
+if($MonolithMapGate){
+    if($PassiveSoundMap){
+        foreach($relative in Get-MonolithMapGatePassiveSources01){CopyNew (Inside $repo $relative) (Inside $payload $relative)}
+    }
+}else{
+    $modules=@(Get-ChildItem -LiteralPath (Join-Path $repo 'src/acoustics') -Recurse -File -Filter '*.mjs')+@(Get-Item -LiteralPath (Join-Path $repo 'tools/Run-Gameplay.mjs'))+@(Get-ChildItem -LiteralPath (Join-Path $repo 'tools/soundmap') -Recurse -File)
+    $modules+=@('config/vehicle-loudness-policy.json','tools/acoustics-06-scenes.mjs','tools/acoustics-08-2-scenes.mjs','tests/fixtures/acoustics-scenes.mjs')|ForEach-Object{Get-Item -LiteralPath (Join-Path $repo $_)}
+    foreach($module in $modules){$relative=[IO.Path]::GetRelativePath($repo,$module.FullName);CopyNew $module.FullName (Inside $payload $relative)}
+}
 if($manifest){
     $manifest.bindings=@(Get-ChildItem $payload -Recurse -File|Sort-Object FullName|ForEach-Object{[ordered]@{file=[IO.Path]::GetRelativePath($payload,$_.FullName).Replace('\','/');sha256=(Hash $_.FullName)}})
     if($manifest.bindings.Count-gt512){throw 'Existing immutable payload binding budget exceeded.'}
     WriteJson (Join-Path $payload 'playable.json') $manifest
 }
-WriteJson (Join-Path $integration 'package.json') ([ordered]@{schema=1;manifestSha256=$(if($manifest){Hash (Join-Path $payload 'playable.json')}else{$null});privateRetainedAssets=[bool]$manifest;exactBuildQualified=$false})
+$descriptor=[ordered]@{schema=1;manifestSha256=$(if($manifest){Hash (Join-Path $payload 'playable.json')}else{$null});privateRetainedAssets=[bool]$manifest;exactBuildQualified=$false}
+if($monolithSourceCommit){
+    $presenterPin=$monolithPins | Where-Object file -CEQ ('monolith/'+$shvdneMonolithPresenter)
+    $descriptor.monolithPresenterSha256=$presenterPin.sha256
+}
+WriteJson (Join-Path $integration 'package.json') $descriptor
+if($worldPlan){$worldStaging=Write-ShvdneWorldWorkspace $worldPlan $output $integration -Portable:$WorldInstaller}
+if($WorldInstaller){
+    CopyNew (Join-Path $qualification 'Setup.ps1') (Join-Path $output 'Setup.ps1')
+    $helper='WorldPreparation01.psm1'
+    $boundHelper=@($worldPlan.pins|Where-Object file -CEQ "tools/playable/$helper")[0]
+    $helperFile=Join-Path $output $helper
+    CopyNew (Join-Path $output "world-workspace/tools/playable/$helper") $helperFile
+    # This package-local module is trusted setup code. The external workspace is
+    # verified as data and never imported or executed during installation.
+    if((Hash $helperFile) -cne $boundHelper.sha256 -or
+        (Hash $helperFile) -cne (Hash (Join-Path $PSScriptRoot "playable/$helper"))){
+        throw 'The staged world setup helper differs from the current trusted installer helper.'
+    }
+    $recipeFile=Join-Path $output $worldStaging.recipe
+    if($PassiveSoundMap){
+        foreach($pin in Get-MonolithMapGateRuntimePins01){
+            CopyNew (Inside (Join-Path $output 'world-workspace') $pin.file) (Inside $payload $pin.file)
+        }
+    }
+    $settings=[ordered]@{
+        schema=1;mode='monolith-world-setup';version='private-monolith-world-setup'
+        gameVersion=$prerequisites.gameVersion;prerequisites=$prerequisites.files
+        worldRecipe=@{sha256=$worldStaging.recipeSha256;bytes=(Get-Item -LiteralPath $recipeFile).Length}
+        worldHelper=@{sha256=$boundHelper.sha256;bytes=(Get-Item -LiteralPath $helperFile).Length}
+        files=@(Get-ChildItem -LiteralPath $scripts -Recurse -File|Sort-Object FullName|ForEach-Object{
+            @{file=[IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/');sha256=Hash $_.FullName;bytes=$_.Length}
+        })
+    }
+    if($MonolithMapGate){
+        $settings.mode='monolith-map-gate'
+        $settings.version='private-monolith-map-gate'
+        $gateSource=Join-Path $qualification $gateHelper
+        $gateFile=Join-Path $output $gateHelper
+        CopyNew $gateSource $gateFile
+        if((Hash $gateFile) -cne (Hash $gateSource)){throw 'The staged Monolith map gate helper differs.'}
+        $settings.mapGate=@{passiveSoundMap=[bool]$PassiveSoundMap;helper=@{sha256=Hash $gateFile;bytes=(Get-Item -LiteralPath $gateFile).Length}}
+        Assert-MonolithMapGateProfile01 $candidateConfig @($settings.files|ForEach-Object{[pscustomobject]$_}) ([bool]$PassiveSoundMap)
+    }
+    WriteJson (Join-Path $output 'manifest.json') $settings
+}
 $guide=@'
 RichAudio MIGRATION-SHVDNE-01 offline candidate. NOT APPROVED FOR INSTALLATION.
 
@@ -80,7 +188,31 @@ No executable installer, service, scheduled task or privileged component exists.
 Rollback after a separately approved trial removes only manifest-owned new files
 and restores exact backed-up originals. Never delete the shared scripts folder.
 '@
+if($WorldInstaller -and !$MonolithMapGate){
+    $guide+=@'
+
+Optional dormant installer layout
+The local world recipe and world-workspace travel with this folder. Setup
+binds them to the selected local game and external tools during installation.
+The default workspace is the extracted world-workspace folder. Setup also
+accepts an existing alternate workspace when all bound files match.
+'@
+}
+if($MonolithMapGate){
+    $guide=@'
+Private Monolith and F10 map setup gate
+
+Staged for a separately approved Story Mode trial. The Monolith menu starts
+with this profile. GTA retains native vehicle audio. Map preparation starts
+only when the user selects Build. Passive SoundMap, when included, opens on
+request. Setup requires the explicit MonolithMapGate option for Install.
+The local world recipe and world-workspace travel with this folder. Setup
+binds them to the selected local game and external tools at installation.
+'@
+}
 [IO.File]::WriteAllText((Join-Path $output 'README.txt'),$guide,[Text.UTF8Encoding]::new($false))
-$receipt=[ordered]@{schema=1;kind='MIGRATION-SHVDNE-01-private-package';buildReceiptSha256=(Hash $BuildReceipt);retainedManifestSha256=$retainedHash;privateRetainedAssets=[bool]$manifest;installed=$false;liveAuthorized=$false;probeIncluded=$false;thirdPartyLoaderBundled=$false;files=@(Get-ChildItem $output -Recurse -File|Sort-Object FullName|ForEach-Object{[ordered]@{file=[IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/');sha256=(Hash $_.FullName);bytes=$_.Length}})}
+$receipt=[ordered]@{schema=1;kind='MIGRATION-SHVDNE-01-private-package';buildReceiptSha256=(Hash $BuildReceipt);retainedManifestSha256=$retainedHash;monolithSourceCommit=$monolithSourceCommit;privateRetainedAssets=[bool]$manifest;installed=$false;liveAuthorized=$false;probeIncluded=$false;thirdPartyLoaderBundled=$false;files=@(Get-ChildItem $output -Recurse -File|Sort-Object FullName|ForEach-Object{[ordered]@{file=[IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/');sha256=(Hash $_.FullName);bytes=$_.Length}})}
+if($worldStaging){$receipt.worldPreparationStaging=$worldStaging}
+if($MonolithMapGate){$receipt.monolithMapGate=@{passiveSoundMap=[bool]$PassiveSoundMap;requiresFreshApproval=$true;runtimeReady=$false}}
 WriteJson (Join-Path $output 'package-receipt.json') $receipt
 Write-Output $output

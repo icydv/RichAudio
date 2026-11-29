@@ -27,6 +27,13 @@ function Configure([string]$name,[string]$body){
 function StartWorker{$w=[RichAudio.Preparation.WorldWarmupSupervisor]::new();$workers.Add($w);$w.Start($configuration,$exe);return $w}
 function WaitFile([string]$file){$clock=[Diagnostics.Stopwatch]::StartNew();while(!(Test-Path -LiteralPath $file)){if($clock.Elapsed.TotalSeconds -gt 15){throw 'Fixture startup timed out'};Start-Sleep -Milliseconds 50}}
 function ChildGone([string]$pidFile){$ownedId=[int][IO.File]::ReadAllText($pidFile);$clock=[Diagnostics.Stopwatch]::StartNew();while(Get-Process -Id $ownedId -ErrorAction SilentlyContinue){if($clock.Elapsed.TotalSeconds -gt 4){throw 'Owned fixture descendant survived job close'};Start-Sleep -Milliseconds 50}}
+function AwaitInitialObservation($worker,[string]$expected){
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ while($worker.InitialObservationState -cne $expected){
+  if($clock.Elapsed.TotalSeconds -gt 5){throw ('Unexpected initial observation state: '+$worker.InitialObservationState)}
+  Start-Sleep -Milliseconds 20
+ }
+}
 try{
  Assert ([RichAudio.Preparation.WorldWarmupSupervisor]::ConfigurationForGameExecutable($exe) -eq (Join-Path $game 'Plugins\RichAudio.WorldWarmup.json')) 'cached RPH assembly must not change installed sidecar location'
  # Exercise the real sidecar generator's defaults against the real supervisor
@@ -46,6 +53,54 @@ try{
  $c=Configure 'plugin-resume' '[IO.File]::WriteAllText((Join-Path $OutputRoot ''done.txt''),''resumed'')'
  [IO.File]::WriteAllText((Join-Path $c.OutputRoot 'cancel.request'),('plugin-startup:'+[Guid]::NewGuid().ToString('N')))
  $w=StartWorker;Await $w @('preparation-finished-read-summary');Assert (@(Get-ChildItem -LiteralPath $c.OutputRoot -Filter 'cancel.request.acknowledged-*').Count -eq 1) 'own unload marker not retained/acknowledged'
+
+ # Validate the unbound queue separately so a prior successful write cannot
+ # make the wrong-session rejection pass through the already-accepted guard.
+ $frequency=[Diagnostics.Stopwatch]::Frequency;$session='a'*32;$pose=[double[]]@(1.25,-2.5,3)
+ $validation=[RichAudio.Preparation.WorldWarmupSupervisor]::new();$workers.Add($validation)
+ $staleTicks=[Diagnostics.Stopwatch]::GetTimestamp()-$frequency
+ Assert (!$validation.OfferInitialObservation01($session,7,2,$staleTicks,$frequency,$pose)) 'A stale pose cannot enter the initial observation queue'
+ Assert ($validation.OfferInitialObservation01($session,7,2,[Diagnostics.Stopwatch]::GetTimestamp(),$frequency,$pose)) 'A fresh pose can claim the unbound queue'
+ Assert (!$validation.OfferInitialObservation01(('b'*32),8,2,[Diagnostics.Stopwatch]::GetTimestamp(),$frequency,$pose)) 'A competing session cannot replace the queued pose'
+ $validation.Stop()
+
+ $holdWorker=@'
+[IO.File]::WriteAllText((Join-Path $OutputRoot 'held-ready.txt'),'ready')
+$clock=[Diagnostics.Stopwatch]::StartNew()
+while(!(Test-Path -LiteralPath (Join-Path $OutputRoot 'release-held.txt'))){
+ if($clock.Elapsed.TotalSeconds -gt 10){throw 'Held initial observation fixture timed out'}
+ Start-Sleep -Milliseconds 20
+}
+'@
+ $c=Configure 'initial-pose' $holdWorker
+ $w=StartWorker;WaitFile (Join-Path $c.OutputRoot 'held-ready.txt')
+ Assert ($w.OfferInitialObservation01($session,7,2,[Diagnostics.Stopwatch]::GetTimestamp(),$frequency,$pose)) 'The owned worker accepts a fresh pose for publication'
+ AwaitInitialObservation $w 'initial-position-retained'
+ $positionFile=Join-Path $c.OutputRoot 'geometry/initial-observation01.json'
+ $firstPose=[IO.File]::ReadAllText($positionFile)|ConvertFrom-Json
+ Assert ($firstPose.Schema -eq 1 -and $firstPose.Kind -ceq 'RichAudioInitialWorldObservation01' -and
+  $firstPose.GameExecutableSHA256 -ceq $c.GameExecutableSHA256 -and $firstPose.session -ceq $session -and
+  $firstPose.sequence -eq 7 -and $firstPose.generation -eq 2 -and $firstPose.origin -ceq 'normal-gameplay-observation' -and
+  $firstPose.listener.Count -eq 3 -and $firstPose.listener[0] -eq 1.25 -and $firstPose.listener[1] -eq -2.5 -and
+  $firstPose.listener[2] -eq 3 -and $firstPose.sourceAgeMs -ge 0 -and $firstPose.sourceAgeMs -le 500) 'The initial receipt preserves the qualified first pose and its identity'
+ [IO.File]::WriteAllText((Join-Path $c.OutputRoot 'release-held.txt'),'release')
+ Await $w @('preparation-finished-read-summary')
+
+ $c=Configure 'existing-initial-pose' $holdWorker
+ $priorPosition=Join-Path $c.OutputRoot 'geometry/initial-observation01.json'
+ [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($priorPosition))|Out-Null
+ # Give the earlier receipt a fresh timestamp within the new workflow's
+ # admission window. Test the byte identity of that exact pre-existing file.
+ $firstPose.receivedUtc=[DateTime]::UtcNow.ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+ [IO.File]::WriteAllText($priorPosition,($firstPose|ConvertTo-Json -Depth 6))
+ $priorHash=[RichAudio.Preparation.WorldWarmupSupervisor]::Hash($priorPosition)
+ $w=StartWorker;WaitFile (Join-Path $c.OutputRoot 'held-ready.txt')
+ Assert ($w.OfferInitialObservation01($session,8,2,[Diagnostics.Stopwatch]::GetTimestamp(),$frequency,[double[]]@(8,9,10))) 'A fresh offer can check an existing position receipt'
+ AwaitInitialObservation $w 'existing-first-position-preserved'
+ Assert (([RichAudio.Preparation.WorldWarmupSupervisor]::Hash($priorPosition)) -ceq $priorHash) 'A valid earlier receipt survives a later offer byte-for-byte'
+ [IO.File]::WriteAllText((Join-Path $c.OutputRoot 'release-held.txt'),'release')
+ Await $w @('preparation-finished-read-summary')
+
  $c=Configure 'invalid-output' 'throw ''must not execute''';$c.OutputRoot=$game
  [IO.File]::WriteAllText($configuration,($c|ConvertTo-Json -Depth 6));$w=StartWorker;Await $w @('blocked-InvalidDataException')
  $childCommand=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 60'))
@@ -54,7 +109,7 @@ try{
  $c=Configure 'cancel' ($spawn+'Start-Sleep -Seconds 60');$w=StartWorker;WaitFile (Join-Path $c.OutputRoot 'child.pid');$w.Stop();Await $w @('cancelled');ChildGone (Join-Path $c.OutputRoot 'child.pid')
  $c=Configure 'framework-abort' ($spawn+'Start-Sleep -Seconds 60');$w=StartWorker;WaitFile (Join-Path $c.OutputRoot 'child.pid');$callback=[Diagnostics.Stopwatch]::StartNew();$w.AbortAndCloseContainment();$callback.Stop();Assert ($callback.ElapsedMilliseconds-lt250) 'framework abort must not join the preparation worker';ChildGone (Join-Path $c.OutputRoot 'child.pid');Await $w @('cancelled')
  $c=Configure 'deadline' ($spawn+'Start-Sleep -Seconds 60');$w=StartWorker;Await $w @('deadline') 30;ChildGone (Join-Path $c.OutputRoot 'child.pid')
- 'Startup supervisor fixtures passed: actual generated full-world sidecar defaults, one queued worker across repeated start, exact bindings, private output, own-marker resume, manual cancellation, normal completion, orphan cleanup, cancellation, framework-abort containment and monotonic deadline. No game/RPH/audio ran.'
+ 'Startup supervisor fixtures passed: actual generated full-world sidecar defaults, one queued worker across repeated start, exact bindings, initial pose publication and preservation, private output, own-marker resume, manual cancellation, normal completion, orphan cleanup, cancellation, framework-abort containment and monotonic deadline. No game/RPH/audio ran.'
 }finally{
  foreach($w in $workers){$w.Stop()}
  Start-Sleep -Milliseconds 2200

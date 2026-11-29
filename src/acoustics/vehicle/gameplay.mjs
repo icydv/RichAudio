@@ -333,6 +333,13 @@ export class StockGameplay {
   if(this.#installedSceneService01||this.#installedSceneStopped01||!service||!['bindConsumer01','evaluateConsumerCandidate01','recordConsumerOutcome01','discardConsumerCandidate01','tickConsumer01','beginStop01'].every(k=>typeof service[k]==='function'))throw Error('One production installed scene service required');
   this.#installedSceneService01=service;service.bindConsumer01(this);this.updateInstalledConsumerWorkload01();return this;
  }
+ detachInstalledSceneService01(service,reason){
+  if(this.#installedSceneService01!==service||this.#installedSceneStopped01||this.installedRenderPreparing01)
+   throw Error('Installed scene service can only detach between renders');
+  service.beginStop01(this.now(),reason);
+  this.#installedSceneService01=null;
+  this.installedConsumerWorkloadKey01=null;
+ }
  updateInstalledConsumerWorkload01(){
   if(!this.#installedSceneService01)return;
   const settings=this.settings,key=[settings.quality,this.quality.active,settings.acceleration,this.pipeline.backend.active,settings.reflections,settings.mode,this.telemetry?.enabled===true].join(':');
@@ -806,9 +813,11 @@ export class StockGameplay {
    }
   }
   const beforePcm=this.now();
+  const mixCpuStart=threadCpu?threadCpu():null;
   if(this.pipeline.lastControl.paths.length>0)this.stageCounters.acousticPathBlocks++;
   const before=this.pipeline.renderer.stats.limited;this.pipeline.process(this.inputs,this.left,this.right,BLOCK,null,null,this.settings.airflowEnabled?this.localAirflow:null);
   const mixedAt=tail?this.now():0;
+  const mixCpu=mixCpuStart?threadCpu(mixCpuStart):null;
   observePcmBlock(this.left,this.stageCounters.stereo,this.right);
   if(this.pipeline.renderer.stats.limited!==before){this.stats.clippingFaults++;throw Error('headroom invariant failed; stock fallback required');}
   const elapsed=this.now()-start;this.stats.blocks++;this.stats.maximumProcessingMs=Math.max(this.stats.maximumProcessingMs,elapsed);
@@ -828,6 +837,7 @@ export class StockGameplay {
    const cpu=cpuStart?threadCpu(cpuStart):null;
    this.lastTailLatency04={renderStartedAt:start,threadCpuMs:cpu?(cpu.user+cpu.system)/1000:null,
     sourceThreadCpuMs:sourceCpu?(sourceCpu.user+sourceCpu.system)/1000:null,mixMs:mixedAt-beforePcm,
+    mixThreadCpuMs:mixCpu?(mixCpu.user+mixCpu.system)/1000:null,
     grainMatches:tail.count-matchCount,grainMatchMs:tail.ms-matchMs,sourceArrivals:this.stats.arrivals-arrivalsBefore,
     sceneChanged:sceneBefore!==this.pipeline.simulation.scene};
   }

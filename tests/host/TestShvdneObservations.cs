@@ -22,7 +22,7 @@ internal static class TestShvdneObservations
         public readonly Dictionary<int, VehicleObservation> Vehicles = new Dictionary<int, VehicleObservation>();
         public bool StoryReady { get { return Ready; } }
         public int PlayerVehicleHandle { get { return Player; } }
-        public int[] DiscoverVehicles(double[] p, float r) { return Vehicles.Keys.ToArray(); }
+        public int[] DiscoverVehicles(double[] p, float r) { return Vehicles.Keys.OrderBy(handle => handle).ToArray(); }
         public CameraObservation ReadCamera() { return Camera(Time); }
         public VehicleObservation ReadVehicle(int handle)
         {
@@ -87,10 +87,27 @@ internal static class TestShvdneObservations
                 Check(a.Vehicles[0].Id == b.Vehicles[0].Id && b.Vehicles[0].Generation == 1, "continuous source identity");
                 Check(GameplayWire.Decode(GameplayWire.Encode(b, Session), Session).Vehicles.Length == 2, "unchanged schema round trip");
             });
-            Test("dismount retains bank context and revokes rider attachment", delegate {
-                var s = new Source(); var o = s.Add(257, true); var sampler = s.Sampler(); var a = sampler.Capture();
-                s.Advance(); o.PlayerDriver = false; o.VehicleView = false; s.Player = 0; var b = sampler.Capture();
-                Check(a.Vehicles[0].Id == b.Vehicles[0].Id && b.Vehicles[0].Context == "player" && b.Vehicles[0].RiderAttached == false && b.Vehicles[0].RiderViewAttached == false, "context independent of attachment");
+            Test("rendering renews source identity on mount and dismount", delegate {
+                var s = new Source { Player = 0 }; var o = s.Add(257); s.Add(513).Position[0] = 10; var sampler = s.Sampler(); var a = sampler.Capture();
+                s.Advance(); o.PlayerDriver = true; o.VehicleView = true; s.Player = 257; var b = sampler.Capture();
+                Check(b.Vehicles[0].Id != a.Vehicles[0].Id && b.Vehicles[0].Context == "player" && b.Vehicles[0].Generation == 1 && b.Vehicles[0].RiderAttached == true && b.Vehicles[0].RiderViewAttached == true, "mount starts a fresh player bank lifetime");
+                s.Advance(); o.PlayerDriver = false; o.VehicleView = false; s.Player = 0; var c = sampler.Capture();
+                Check(c.Vehicles[0].Id != a.Vehicles[0].Id && c.Vehicles[0].Id != b.Vehicles[0].Id && c.Vehicles[0].Context == "npc" && c.Vehicles[0].Generation == 1 && c.Vehicles[0].RiderAttached == false && c.Vehicles[0].RiderViewAttached == false, "dismount starts a fresh NPC bank lifetime");
+                Check(a.Vehicles[1].Id == b.Vehicles[1].Id && a.Vehicles[1].Id == c.Vehicles[1].Id, "unrelated lifetime continues");
+            });
+            Test("dismount retires the render source when the new context is disallowed", delegate {
+                var s = new Source(); var o = s.Add(257, true);
+                var sampler = new SharedFrameSampler(Session, s, (model, context) => context == "player", 4, s.Clock);
+                var a = sampler.Capture();
+                s.Advance(); o.PlayerDriver = false; o.VehicleView = false; s.Player = 0;
+                Check(sampler.Capture().Vehicles.Length == 0, "NPC cannot inherit the allowed player bank");
+                s.Advance(); o.PlayerDriver = true; o.VehicleView = true; s.Player = 257;
+                Check(sampler.Capture().Vehicles[0].Id != a.Vehicles[0].Id, "mount cannot revive the retired player lifetime");
+            });
+            Test("transport validation retains bank context and revokes rider attachment", delegate {
+                var s = new Source(); var o = s.Add(257, true); var sampler = s.Sampler(); sampler.IncludeTransportObservations = true; o.RpmRatio = null; var a = sampler.Capture().VehicleObservations02[0];
+                s.Advance(); o.PlayerDriver = false; o.VehicleView = false; s.Player = 0; var b = sampler.Capture().VehicleObservations02[0];
+                Check(a.Id == b.Id && b.Context == "player" && b.RiderAttached == false && b.RiderViewAttached == false, "diagnostic context independent of attachment");
             });
             Test("invalid handle retirement prevents source resurrection", delegate {
                 var s = new Source(); var o = s.Add(257, true); var sampler = s.Sampler(); string id = sampler.Capture().Vehicles[0].Id;
@@ -118,6 +135,48 @@ internal static class TestShvdneObservations
             Test("published frames own immutable vector snapshots", delegate {
                 var s = new Source(); var o = s.Add(257, true); var sampler = s.Sampler(); var a = sampler.Capture(); o.Position[0] = 99;
                 Check(a.Vehicles[0].Position[0] == 0, "copy boundary prevents future source mutation");
+            });
+            Test("nearby pose snapshots include unsupported and RPM-less vehicles", delegate {
+                var s = new Source(); var o = s.Add(257, true); o.RpmRatio = null; o.Position[0] = 3;
+                s.Add(513).Position[0] = 4;
+                var sampler = new SharedFrameSampler(Session, s, (model, context) => false, 1, s.Clock);
+                Check(sampler.Capture().Vehicles.Length == 0 && sampler.LastNearbyVehicles.Length == 0, "passive output is opt-in");
+                sampler.IncludeNearbyVehicles = true; s.Advance();
+                var frame = sampler.Capture(); var nearby = sampler.LastNearbyVehicles;
+                Check(frame.Vehicles.Length == 0 && frame.VehicleObservations02 == null, "passive output stays outside the wire fleet");
+                Check(nearby.Length == 2 && nearby[0].Model == 0xf9300cc5 && nearby[0].PlayerDriver && nearby[0].VehicleView && nearby[0].Running && nearby[0].ObservationTicks == s.Time, "validated player and NPC poses are available before eligibility filtering");
+                o.Position[0] = 99; o.Velocity[0] = 20; o.Forward[1] = -1; o.Up[2] = -1;
+                Check(nearby[0].Position[0] == 3 && nearby[0].Velocity[0] == 0 && nearby[0].Forward[1] == 1 && nearby[0].Up[2] == 1, "passive position, velocity and basis are copied");
+            });
+            Test("nearby pose filtering rejects invalid and distant rows", delegate {
+                var s = new Source(); s.Add(257, true).Position[0] = 601;
+                s.Add(513).Position[0] = 8;
+                s.Add(514).Forward[0] = Double.NaN;
+                var stale = s.Add(515); stale.Before -= 2 * Step; stale.After = stale.Observed = stale.Before;
+                s.Add(516).Model = 0;
+                var sampler = new SharedFrameSampler(Session, s, (model, context) => false, 1, s.Clock);
+                sampler.IncludeNearbyVehicles = true; sampler.Capture();
+                Check(sampler.LastNearbyVehicles.Length == 1 && sampler.LastNearbyVehicles[0].Position[0] == 8, "only the in-range valid NPC is shown");
+            });
+            Test("nearby snapshots are bounded and sorted within the sampled handles", delegate {
+                var s = new Source { Player = 1025 };
+                for (int handle = 513; handle <= 520; handle++) s.Add(handle).Position[0] = 521 - handle;
+                s.Add(s.Player, true).Position[0] = 50;
+                var sampler = s.Sampler(1); sampler.IncludeNearbyVehicles = true;
+                Check(sampler.Capture().Vehicles.Length == 1, "render cap stays in force");
+                Check(sampler.LastNearbyVehicles.Select(v => v.Position[0]).SequenceEqual(new double[] { 1, 2, 3, 4, 5, 6, 7, 8 }), "eight nearest already-sampled poses are shown");
+            });
+            Test("nearby snapshots are cleared on over-budget and unpublished captures", delegate {
+                var s = new Source(); s.Add(257, true); bool slow = false;
+                var sampler = new SharedFrameSampler(Session, s, (model, context) => { if (slow) s.Work = Step; return true; }, 1, s.Clock);
+                sampler.IncludeNearbyVehicles = true;
+                sampler.Capture(); Check(sampler.LastNearbyVehicles.Length == 1, "healthy frame supplies one pose");
+                s.Advance(); slow = true; sampler.Capture();
+                Check(sampler.OverBudget == 1 && sampler.LastNearbyVehicles.Length == 0, "overrun withholds passive output");
+                s.Advance(); slow = false; sampler.Capture(); Check(sampler.LastNearbyVehicles.Length == 1, "next healthy pose is available");
+                Check(sampler.Capture() == null && sampler.LastNearbyVehicles.Length == 0, "cached listener clears passive output");
+                s.Advance(); sampler.Capture(); sampler.Invalidate();
+                Check(sampler.LastNearbyVehicles.Length == 0, "invalidation clears passive output");
             });
             Test("invalid pose missing source and getter failure remain isolated", delegate {
                 var s = new Source(); var o = s.Add(257, true); s.Add(513); var sampler = s.Sampler(); sampler.Capture();

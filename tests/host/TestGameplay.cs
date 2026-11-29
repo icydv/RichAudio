@@ -50,6 +50,34 @@ internal static class TestGameplay {
   Check(ring.UnderflowFrames==0,"full reserve retains zero hidden underflow");Check(ring.ConsumedFrames==consumedFrame,"original sample clock remains exact");return true;
  }
  static void RingTests(){Check(!Reserve(4,960),"old four-block reserve reproduces starvation");Check(Reserve(PcmRing.GameplayStartupBlocks,960),"eight-block reserve covers the measured stall with20ms callbacks");Check(Reserve(PcmRing.GameplayStartupBlocks,480),"native10ms partial-block callbacks remain continuous");Check(Math.Abs(PcmRing.GameplayReserveMilliseconds-85.3333333333333)<1e-9,"explicit fixed reserve latency");}
+ static void ClockedFleetCallbackTests(){
+  const string scope="RICHAUDIO_CLOCKED_FLEET_EVIDENCE02", frames="RICHAUDIO_CLOCKED_FLEET_CALLBACK_FRAMES";
+  string oldScope=Environment.GetEnvironmentVariable(scope),oldFrames=Environment.GetEnvironmentVariable(frames);
+  try{
+   Environment.SetEnvironmentVariable(scope,"1");
+   Environment.SetEnvironmentVariable(frames,null);
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",true)==960,"clocked fleet defaults to 960-frame requests");
+   Environment.SetEnvironmentVariable(frames,"480");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",true)==480,"clocked discard fixture can request 480 frames");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",false)==960,"regular gameplay fixture ignores the fleet setting");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay",true)==960,"live gameplay discard mode ignores the fleet setting");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--powertrain-fixture",true)==960,"powertrain fixture ignores the fleet setting");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--powertrain-host",true)==960,"live powertrain ignores the fleet setting");
+   Environment.SetEnvironmentVariable(scope,null);
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",true)==960,"discard fixture without clocked evidence ignores the fleet setting");
+   Environment.SetEnvironmentVariable(scope,"1");
+   Environment.SetEnvironmentVariable(frames,"960");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",true)==960,"clocked discard fixture can explicitly request 960 frames");
+   Environment.SetEnvironmentVariable(frames,"481");
+   bool refused=false;
+   try{GameplayHost.ClockedFleetCallbackFrames("--gameplay-fixture",true);}catch(InvalidDataException){refused=true;}
+   Check(refused,"clocked discard fixture rejects an unsupported callback size");
+   Check(GameplayHost.ClockedFleetCallbackFrames("--gameplay",true)==960,"out-of-scope invalid setting does not block live gameplay");
+  }finally{
+   Environment.SetEnvironmentVariable(scope,oldScope);
+   Environment.SetEnvironmentVariable(frames,oldFrames);
+  }
+ }
  static void PipeTimeoutTests(){
   for(int partial=0;partial<2;partial++){string name="RichAudio.Gameplay.TimeoutTest."+Guid.NewGuid().ToString("N");using(var server=GameplayWire.Server(name))using(var client=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous)){
    var connection=server.BeginWaitForConnection(null,null);client.Connect(1000);server.EndWaitForConnection(connection);if(partial!=0){client.Write(new byte[]{3,0},0,2);client.Flush();}
@@ -241,7 +269,7 @@ internal static class TestGameplay {
   try{
    if(args.Length==5&&args[0]=="--own-fleet")return OwnFleet(args);
    bool fleet=args.Length==3&&args[2].StartsWith("--fleet-",StringComparison.Ordinal);
-   if(!fleet){RingTests();PipeTimeoutTests();}
+   if(!fleet){RingTests();ClockedFleetCallbackTests();PipeTimeoutTests();}
    if(args.Length==1&&args[0]=="--ring-only"){Console.WriteLine("PASS "+checks+" exact PCM reserve / native callback / retained starvation guard / real pipe timeout checks; no endpoint");return 0;}
    root=Path.GetFullPath(args[0]);string manifest=Path.Combine(root,"playable.json");var raw=fleet?Read(manifest):null;
    string wallPath=Path.Combine(root,"installed-wall-drive.json");
@@ -269,7 +297,7 @@ internal static class TestGameplay {
     double tangentLength=Math.Sqrt(wallTangent[0]*wallTangent[0]+wallTangent[1]*wallTangent[1]);
     Check(Math.Abs(tangentLength-1)<.00001&&wallTangent[2]==0,"horizontal unit drive tangent");
    }
-   runtime=new GameplayRuntime(retainedWall||!environmentFixture);runtime.Start(pointer,c.GameExecutable,args[1]);Until(()=>runtime.Configuration!=null,5000,0);Thread.Sleep(250);Check(runtime.Attempts==0,"no host before Story readiness");runtime.SetStoryReady(true);
+   runtime=new GameplayRuntime(fleet||!environmentFixture);runtime.Start(pointer,c.GameExecutable,args[1]);Until(()=>runtime.Configuration!=null,5000,0);Thread.Sleep(250);Check(runtime.Attempts==0,"no host before Story readiness");runtime.SetStoryReady(true);
    Until(()=>runtime.HostPid>0,5000,fleet?0:1);owned.Add(runtime.HostPid);
    if(fleet){var parts=args[2].Substring("--fleet-".Length).Split('-');return FleetBenchmark(int.Parse(parts[0]),int.Parse(parts[1]),!raw.ContainsKey("vehicleSourcePolicy"));}
    if(deliveryFixture)return DeliveryCase(args[2]);

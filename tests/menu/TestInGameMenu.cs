@@ -22,6 +22,183 @@ public static class TestInGameMenu
     {foreach(var hit in frame.Regions)if(hit.Kind==kind&&hit.RowIndex==row&&hit.ValueIndex==value)return hit;throw new Exception("Expected menu hit region");}
     private static MenuAction Click(AcousticMenuModel model,HitRegion hit,float fraction=.5f)
     {return model.Pointer(hit.X+hit.Width*fraction,hit.Y+hit.Height*.5f,true,0);}
+    private static void MonolithTests()
+    {
+        var menu=new AcousticMenuModel(true);
+        menu.Open(MenuPreferences.Defaults);
+        Func<int,int,MenuStatus,MenuFrame> frame=menu.BuildMonolithFrame;
+        var original=frame(1600,1000,MenuStatus.NativeOnly());
+        bool panel=false,logo=false;
+        foreach(var command in original.Commands){
+            if(command.Kind==DrawCommandKind.Surface)panel=command.X==205&&command.Y==187&&command.Width==1190&&command.Height==650;
+            if(command.Kind==DrawCommandKind.Logo)logo=command.X==250&&command.Y==224&&command.Width==265;
+        }
+        Check(original.Monolith&&original.Width==1600&&original.Height==1000&&panel&&logo,
+            "approved Monolith panel and logo use original logical geometry");
+        Check(HasText(original,"GTA native audio only")&&HasText(original,"0 paths/source"),"native profile reports the zero active path budget");
+        Check(HasText(original,"OPEN SOUNDMAP"),"native profile offers the explicit SoundMap action in the original footer");
+        var opening=new MonolithOpening();
+        opening.SetOpen(true,100);var first=opening.Sample(100);
+        Check(first.Elapsed==0&&first.Visible&&!first.FullyOpen&&first.CapturesInput,"opening starts with the accepted input");
+        Check(!opening.Sample(1499).FullyOpen,"shutters gate edits before 1.4 seconds");
+        var settled=opening.Sample(1500);
+        var view=MonolithOpening.Present(original,settled,500,500,true);
+        Check(settled.FullyOpen&&view.Motion.CursorVisible&&Object.ReferenceEquals(original.Commands,view.Commands),
+            "settled Monolith presents unchanged layout commands with pointer position");
+        float x,y;
+        MonolithGeometry.Vertex(1.4,0,0,out x,out y);
+        Check(x==205&&y==187,"original shutters consolidate at the approved panel corner");
+        opening.SetOpen(false,1501);var closing=opening.Sample(1501,true);
+        Check(!closing.Visible&&closing.CapturesInput&&!opening.Sample(1502,false).CapturesInput,
+            "original instant close retains input capture until release");
+        var wide=frame(3440,1440,MenuStatus.NativeOnly());
+        var playback=Region(wide,HitRegionKind.Category,2,1);
+        Check(playback!=null&&Math.Abs(playback.X-(568+232*1.44f))<.01,"ultrawide category hit region follows the original centred canvas");
+        Click(menu,playback);
+        var playbackFrame=frame(3440,1440,MenuStatus.NativeOnly());
+        Check(menu.SelectedIndex==2&&HasText(playbackFrame,"RichAudio output"),"pointer switches to the playback controls");
+        var level=Region(playbackFrame,HitRegionKind.Level,3,-1);
+        Click(menu,level,.4f);
+        Check(menu.Pending.OutputLevel==.4&&menu.Dirty,"scaled pointer edits the same pending output setting");
+        Select(menu,AcousticMenuModel.MenuKeyRow);
+        var scrolled=frame(3440,1440,MenuStatus.NativeOnly());
+        Click(menu,Region(scrolled,HitRegionKind.MenuKeyChoice,AcousticMenuModel.MenuKeyRow,1));
+        Check(menu.Pending.MenuToggleKey=="F7","scrolled playback leaves the saved shortcut editable");
+        var measured=MenuStatus.Measured("performance","performance","cpu","cpu","Example device", "Conditional direct sound",12,0,"",
+            settingsDetail:"Renderer completed a block with saved settings.");
+        var running=frame(1920,1080,measured);
+        Check(HasText(running,measured.SettingsDetail)&&HasText(running,"Conditional direct sound"),
+            "current renderer acknowledgement remains visible alongside the fallback");
+        var refreshed=frame(1920,1080,MenuStatus.Measured("performance","performance","cpu","cpu","Example device", "Conditional direct sound",12,0,"",
+            settingsDetail:"Waiting for a block with saved settings."));
+        Check(!Object.ReferenceEquals(running,refreshed)&&HasText(refreshed,"Waiting for a block with saved settings."),
+            "renderer acknowledgement invalidates the original settled draw-command cache");
+        var action=Region(refreshed,HitRegionKind.Row,AcousticMenuModel.RecordingRow,-1);
+        Check(action.AccessibleName=="OPEN SOUNDMAP"&&Click(menu,action)==MenuAction.OpenSoundMap&&!menu.Visible,
+            "original footer region triggers explicit SoundMap and closes");
+        Check(menu.BuildFrame(1920,1080,null).Commands.Count==0,"legacy non-live fixture entry still handles the closed model");
+    }
+    private static void MapSetupTests()
+    {
+        var menu=new AcousticMenuModel(true);
+        menu.Open(MenuPreferences.Defaults);
+        var audio=MenuStatus.NativeOnly();
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Checking));
+        var checking=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(checking.Monolith&&HasText(checking,"Checking acoustic map")&&HasText(checking,"Checking map files")&&
+            HasText(checking,"Open SoundMap")&&!HasText(checking,"Acoustic Quality"),
+            "verification shows the Monolith setup panel and withholds audio controls");
+        var original=menu.Pending;
+        Check(menu.Handle(MenuInput.Right)==MenuAction.None&&Object.ReferenceEquals(original,menu.Pending),
+            "blocked setup input cannot edit preferences");
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Working,"42 archives catalogued · 173 paths planned.",null,"Indexing installed archives"));
+        var indexing=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(HasText(indexing,"Indexing installed archives")&&HasText(indexing,"42 archives catalogued · 173 paths planned")&&
+            !HasText(indexing,"Checking map files")&&!HasText(indexing,"%")&&!HasText(indexing,"APPLY CHANGES"),
+            "active archive progress replaces the placeholder without claiming total map progress");
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Working,"275 of 900 YMAPs checked. 3 failed.",null,"Projecting map placements"));
+        var projecting=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(HasText(projecting,"Projecting map placements")&&HasText(projecting,"275 of 900 YMAPs checked")&&
+            !HasText(projecting,"Checking map files")&&!HasText(projecting,"%")&&HasText(projecting,"Open SoundMap"),
+            "active placement progress keeps its measured local amount and allowed viewer");
+
+        var stages=new[]{MapSetupStage.Missing,MapSetupStage.Stale,MapSetupStage.Corrupt,MapSetupStage.Uncertain,
+            MapSetupStage.Failed,MapSetupStage.Interrupted};
+        var actions=new[]{MapSetupAction.Build,MapSetupAction.Rebuild,MapSetupAction.Rebuild,MapSetupAction.Retry,
+            MapSetupAction.Retry,MapSetupAction.Resume};
+        var requests=new[]{MenuAction.BuildMap,MenuAction.RebuildMap,MenuAction.RebuildMap,MenuAction.RetryMap,
+            MenuAction.RetryMap,MenuAction.ResumeMap};
+        for(int i=0;i<stages.Length;i++){
+            var status=new MapSetupStatus(stages[i],"Worker detail");
+            menu.SetMapSetupStatus(status);
+            var frame=menu.BuildMonolithFrame(3440,1440,audio);
+            Check(status.Action==actions[i]&&!status.IsReady&&HasText(frame,"Worker detail")&&HasText(frame,"Open SoundMap")&&
+                !HasText(frame,"Acoustic Quality")&&!HasText(frame,"APPLY CHANGES")&&!HasText(frame,"START RECORDING"),
+                "non-ready map report offers passive SoundMap alongside its own action and withholds settings and recording");
+            var button=Region(frame,HitRegionKind.MapSetupAction,AcousticMenuModel.ApplyRow,(int)actions[i]);
+            if(i==0)Check(HasText(frame,"Acoustic map required")&&button.AccessibleName=="Build acoustic map"&&
+                HasText(frame,"Build acoustic map"),"missing map uses the required heading and labeled build action");
+            if(i==1||i==2)Check(HasText(frame,"Acoustic map needs rebuilding")&&button.AccessibleName=="Rebuild acoustic map"&&
+                HasText(frame,"Rebuild acoustic map"),"stale and corrupt maps name the rebuild action");
+            Check(Click(menu,button)==requests[i]&&menu.Visible,"setup pointer emits the correct request without inferring success");
+            Check(menu.Handle(MenuInput.Accept)==requests[i]&&Object.ReferenceEquals(menu.Pending,original),
+                "setup keyboard emits the same request without editing preferences");
+        }
+
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.SavedVerified,"10663 of 10663 eligible resources prepared, 0 pending."));
+        var saved=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(HasText(saved,"Saved acoustic map verified")&&HasText(saved,"Apply is waiting for live world and renderer verification")&&
+            !HasText(saved,"could not be verified")&&!HasText(saved,"APPLY CHANGES")&&menu.Handle(MenuInput.Accept)==MenuAction.RetryMap,
+            "saved-map success identifies the separate Apply gate and offers proof-only Retry");
+        menu.Close();menu.Open(original);
+        Check(HasText(menu.BuildMonolithFrame(1600,1000,audio),"Saved acoustic map verified"),
+            "reopening Monolith retains saved-map verification");
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Working,"Preparing collision bounds",45));
+        var measured=menu.BuildMonolithFrame(1600,1000,audio,.99);
+        Check(HasText(measured,"45%")&&HasText(measured,"Building acoustic geometry")&&HasText(measured,"Preparing collision bounds"),
+            "the measured percentage, current stage and supplied detail are visible");
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Working,"Checking this pass's saved geometry.",100,"Checking saved geometry"));
+        var revalidating=menu.BuildMonolithFrame(1600,1000,audio,1);
+        Check(HasText(revalidating,"Checking saved geometry")&&HasText(revalidating,"99%")&&
+            !HasText(revalidating,"Building acoustic geometry")&&!HasText(revalidating,"100%")&&!HasText(revalidating,"APPLY CHANGES"),
+            "saved geometry checking shows a bounded percentage without presenting it as new conversion or readiness");
+        var completedCount=new MapSetupStatus(MapSetupStage.Working,progressPercent:100);
+        menu.SetMapSetupStatus(completedCount);
+        var working=menu.BuildMonolithFrame(1600,1000,audio,1.01);
+        DrawCommand progress=null;
+        foreach(var command in working.Commands)if(command.Kind==DrawCommandKind.LogoProgress)progress=command;
+        Check(!completedCount.IsReady&&progress!=null&&progress.Progress==.99&&HasText(working,"99%")&&
+            !HasText(working,"100%")&&!HasText(working,"Acoustic Quality")&&HasText(working,"Open SoundMap"),
+            "an inherited 100 percent count is capped at 99 and never opens settings");
+        Check(Object.ReferenceEquals(working,menu.BuildMonolithFrame(1600,1000,audio,1.04))&&
+            !Object.ReferenceEquals(working,menu.BuildMonolithFrame(1600,1000,audio,1.06)),
+            "animated crest uses bounded frame updates");
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Working));
+        var reduced=menu.BuildMonolithFrame(1600,1000,audio,2,reducedMotion:true);
+        foreach(var command in reduced.Commands)if(command.Kind==DrawCommandKind.LogoProgress)progress=command;
+        Check(progress!=null&&!progress.Progress.HasValue&&progress.ReducedMotion&&
+            HasText(reduced,"Checking map files")&&!HasText(reduced,"%")&&
+            Object.ReferenceEquals(reduced,menu.BuildMonolithFrame(1600,1000,audio,3,reducedMotion:true)),
+            "unknown progress remains unknown and reduced motion keeps it static");
+
+        var soundMap=Region(reduced,HitRegionKind.Row,AcousticMenuModel.RecordingRow,-1);
+        Check(soundMap.AccessibleName=="Open SoundMap"&&Click(menu,soundMap)==MenuAction.OpenSoundMap&&!menu.Visible,
+            "pointer opens passive SoundMap and dismisses setup during map work");
+        menu.Open(MenuPreferences.Defaults);
+        Check(HasText(menu.BuildMonolithFrame(1600,1000,audio),"Preparing acoustic map"),
+            "reopening after the SoundMap action keeps the in-progress setup");
+        menu.Handle(MenuInput.Right);
+        Check(menu.SelectedIndex==AcousticMenuModel.RecordingRow&&menu.Handle(MenuInput.Accept)==MenuAction.OpenSoundMap&&!menu.Visible,
+            "setup keyboard and controller actions can reach SoundMap while work continues");
+        menu.Open(MenuPreferences.Defaults);
+
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Ready));
+        var ready=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(HasText(ready,"Acoustic Quality")&&HasText(ready,"OPEN SOUNDMAP")&&
+            HasText(ready,"100% — Acoustic map ready")&&menu.SelectedIndex==0,
+            "worker acceptance returns to the original Monolith controls");
+        menu.Close();
+        menu.Open(MenuPreferences.Defaults);
+        ready=menu.BuildMonolithFrame(1600,1000,audio);
+        Check(HasText(ready,"Acoustic Quality")&&!HasText(ready,"100%"),
+            "a cached ready map opens ordinary settings without a new completion notice");
+        original=menu.Pending;
+        menu.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Stale));
+        Check(Click(menu,Region(ready,HitRegionKind.QualityChoice,0,1))==MenuAction.None&&Object.ReferenceEquals(original,menu.Pending),
+            "withdrawn readiness invalidates the previous settings hit map immediately");
+        Check(menu.Handle(MenuInput.Back)==MenuAction.Close&&!menu.Visible,"Back closes map setup");
+        menu.Open(MenuPreferences.Defaults);
+        Check(HasText(menu.BuildMonolithFrame(1600,1000,audio),"Rebuild acoustic map"),"reopening retains the supplied non-ready map state");
+        var withoutSoundMap=new AcousticMenuModel();
+        withoutSoundMap.Open(MenuPreferences.Defaults);
+        withoutSoundMap.SetMapSetupStatus(new MapSetupStatus(MapSetupStage.Missing));
+        var withoutViewer=withoutSoundMap.BuildMonolithFrame(1600,1000,audio);
+        Check(!HasText(withoutViewer,"Open SoundMap")&&withoutSoundMap.Handle(MenuInput.Accept)==MenuAction.BuildMap,
+            "setup without an injected viewer keeps its original action");
+        withoutSoundMap.Handle(MenuInput.Right);
+        Check(withoutSoundMap.SelectedIndex==AcousticMenuModel.BackRow&&withoutSoundMap.Handle(MenuInput.Accept)==MenuAction.Close,
+            "setup without an injected viewer moves directly from the primary action to Close");
+    }
     private static void ModelTests()
     {
         var menu=new AcousticMenuModel();Check(!menu.Visible,"initially hidden");
@@ -200,7 +377,7 @@ public static class TestInGameMenu
     {
         try{
             if(args.Length!=2)throw new ArgumentException("Repository root and fresh private preview output required");
-            ModelTests();PointerTests();StatusAndLayoutTests();
+            ModelTests();PointerTests();StatusAndLayoutTests();MonolithTests();MapSetupTests();
             assertions+=TestMenuTransition.Run();
 #if MENU_INPUT_TESTS
             assertions+=TestMenuInputRouter.Run();

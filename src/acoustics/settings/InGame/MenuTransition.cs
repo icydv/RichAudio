@@ -94,7 +94,7 @@ namespace RichAudio.Settings.InGame
         public static MenuFrame Present(MenuFrame frame,MenuTransitionState state,int width,int height,
             float cursorX=-1,float cursorY=-1,bool cursorVisible=false)
         {
-            if(width<640||height<360||width>7680||height>4320)
+            if(!AcousticMenuModel.SupportsViewport(width,height))
                 throw new ArgumentOutOfRangeException("width","Bounded menu viewport required");
             float panelWidth=AcousticMenuModel.SidebarWidth*AcousticMenuModel.SidebarScale(width,height);
             var view=Transform(frame,state,panelWidth);

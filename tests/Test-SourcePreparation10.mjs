@@ -173,10 +173,13 @@ test('installed registry prepares only exact requested verified banks before fra
  try{
   const frames=8192,rate=24000,samples=Float32Array.from({length:frames},(_,i)=>.04*Math.sin(i*.07)),bytes=Buffer.from(samples.buffer),sha=createHash('sha256').update(bytes).digest('hex'),core='c'.repeat(64),awc='a'.repeat(64);
   fs.writeFileSync(path.join(folder,'authored.f32'),bytes);
-  const candidateIntervals=Array.from({length:32},(_,i)=>({startFrame:i*256,endFrame:(i+1)*256})),streams=[],analysis=[],links=[];let index=0;
-  const bank={model:'authored_bank10',provenance:{awcSha256:awc,entry:'authored.awc'},layers:Object.fromEntries(['engine','exhaust'].map(role=>[role,Object.fromEntries(['idle','accel','decel'].map(mode=>{
-   const hash=(++index).toString(16).padStart(8,'0');streams.push({name:role+'_'+mode,hash});analysis.push({model:'authored_bank10',layer:role,state:mode,file:'authored.f32',frames,sampleRate:rate,candidateIntervals});
-   links.push({State:'verified-installed-container-and-stream',CandidateCount:1,Candidates:[{Path:'authored.awc'}],AwcSHA256:awc,FullRelStreamHash:hash,MaskedAwcStreamId:hash,Stream:{StreamId:hash,Frames:frames,SampleRate:rate,Codec:0}});
+  const candidateIntervals=Array.from({length:32},(_,i)=>({startFrame:i*256,endFrame:(i+1)*256})),streams=[],analysis=[],links=[];
+  const playerSlots={engine_accel:0,exhaust_accel:1,engine_decel:2,exhaust_decel:3,engine_idle:4,exhaust_idle:5};
+  const bank={model:'authored_bank10',provenance:{awcSha256:awc,entry:'authored.awc',archive:'authored.rpf'},layers:Object.fromEntries(['engine','exhaust'].map(role=>[role,Object.fromEntries(['idle','accel','decel'].map(mode=>{
+   const name=role+'_'+mode,Index=playerSlots[name],hash=(Index+1).toString(16).padStart(8,'0');
+   streams.push({name,hash,asset:{file:'authored.f32',sha256:sha}});
+   analysis.push({model:'authored_bank10',layer:role,state:mode,file:'authored.f32',frames,sampleRate:rate,candidateIntervals});
+   links[Index]={Index,State:'verified-installed-container-and-stream',CandidateCount:1,Candidates:[{Path:'authored.awc',SourceArchive:'authored.rpf'}],AwcSHA256:awc,FullRelStreamHash:hash,MaskedAwcStreamId:hash,Stream:{StreamId:hash,Frames:frames,SampleRate:rate,Codec:0}};
    return [mode,{file:'authored.f32',channels:1,frames,sampleRate:rate,sha256:sha,sourceFormat:{codec:0},granular:{grains:Array.from({length:33},(_,i)=>({UnkUint1:i*256}))}}];
   }))]))};bank.streams=streams;
   const manifest=path.join(folder,'manifest.json');fs.writeFileSync(manifest,JSON.stringify({schema:1,sourceAssemblies:{CodeWalkerCoreSha256:core},vehicles:[bank]}));fs.writeFileSync(path.join(folder,'analysis-intervals.json'),JSON.stringify({streams:analysis}));

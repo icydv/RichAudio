@@ -57,9 +57,11 @@ namespace RichAudio.Settings.InGame
         // Full-height, left-anchored sidebar. No floating window margins:
         // the 1000-unit canvas is fitted to the actual drawable screen height.
         internal const float SidebarWidth=620f,SidebarHeight=1000f;
+        internal static bool SupportsViewport(int width,int height)
+        {return width>=640&&height>=360&&width<=7680&&height<=4320;}
         internal static float SidebarScale(int width,int height)
         {
-            if(width<640||height<360||width>7680||height>4320)throw new ArgumentException("Bounded menu viewport required");
+            if(!SupportsViewport(width,height))throw new ArgumentException("Bounded menu viewport required");
             return Math.Min(height/SidebarHeight,width/900f);
         }
         private static void Viewport(int width,int height,out float scale,out float x,out float y)
@@ -104,13 +106,15 @@ namespace RichAudio.Settings.InGame
                 p.Text(Title(status.ActiveQuality)+"  /  cap "+status.PathBudget+" paths/source",39,152,20,TextColor,true);
                 p.Text(status.ActiveAcceleration.ToUpperInvariant(),501,157,14,Gold,true);
                 string device=String.IsNullOrEmpty(status.Device)?"Device information unavailable":status.Device;
-                p.Wrap(device,39,182,530,12,Muted,1);
+                bool hasSettingsStatus=!String.IsNullOrEmpty(status.SettingsDetail);
+                if(hasSettingsStatus)p.Wrap(status.SettingsDetail,39,175,530,12,GoldLight,1);
+                p.Wrap(device,39,hasSettingsStatus?189:182,530,12,Muted,1);
                 p.Wrap(!String.IsNullOrEmpty(status.FallbackReason)?"Fallback: "+status.FallbackReason:status.Detail,
                     39,203,532,12,!String.IsNullOrEmpty(status.FallbackReason)?Warning:Muted,1);
             }
             else if(status.StockAudioActive)
             {
-                p.Text("Stock audio active",39,155,20,TextColor,true);
+                p.Text(status.NativeAudioOnly?"GTA native audio only":"Stock audio active",39,155,20,TextColor,true);
                 p.Wrap(status.Detail,39,187,525,13,Muted,2);
             }
             else
@@ -120,8 +124,8 @@ namespace RichAudio.Settings.InGame
             }
             if(!String.IsNullOrEmpty(status.WorldDetail))p.Wrap(status.WorldDetail,39,218,532,10,Muted,1);
 
-            p.Text("ACOUSTICS",30,237,12,GoldLight,true);
-            p.Text("* 32 / 64: higher processing cost",347,237,11,Warning);
+            p.Text(status.NativeAudioOnly?"ACOUSTIC PREFERENCES":"ACOUSTICS",30,237,12,GoldLight,true);
+            p.Text(status.NativeAudioOnly?"Stored for compatible audio profiles":"* 32 / 64: higher processing cost",347,237,11,Warning);
             Row(p,0,254,78,"Acoustic Quality",Title(Pending.Quality)+(qualityExperimental(Pending.Quality)?" (experimental)":""));
             string[] qualityNames={"AUTO","12","16","32*","64*"};
             int quality=Array.IndexOf(MenuPreferences.Qualities,Pending.Quality);
@@ -144,7 +148,7 @@ namespace RichAudio.Settings.InGame
             }
 
             p.Text("PLAYBACK",30,409,12,GoldLight,true);
-            string activeAudio=status.StockAudioActive?"GTA audio active / RichAudio stopped":
+            string activeAudio=status.NativeAudioOnly?"RichAudio output inactive":status.StockAudioActive?"GTA audio active / RichAudio stopped":
                 status.Available&&status.ActiveOutputEnabled.HasValue&&status.ActiveOutputLevel.HasValue&&status.ActiveEarlyReflections.HasValue?
                 "Active: "+(status.ActiveOutputEnabled.Value?"On":"Muted")+" / "+
                 ((int)Math.Round(status.ActiveOutputLevel.Value*100)).ToString(CultureInfo.InvariantCulture)+"% / early "+
@@ -159,7 +163,7 @@ namespace RichAudio.Settings.InGame
             Row(p,4,537,40,"Early Reflections",Pending.EarlyReflections?"On":"Off");
             Row(p,5,578,40,"Airflow",Pending.AirflowEnabled?((int)Math.Round(Pending.AirflowLevel*100)).ToString(CultureInfo.InvariantCulture)+"%":"Off");
             Row(p,6,619,40,"Diagnostics Overlay",Pending.DiagnosticsOverlay?"On":"Off");
-            Row(p,7,660,40,"SoundMap viewer",Pending.SoundMapVisible?"Visible":"Hidden");
+            Row(p,7,660,40,openSoundMapAvailable?"SoundMap preference":"SoundMap viewer",Pending.SoundMapVisible?"Visible":"Hidden");
             Row(p,8,701,40,"Audio integration",Pending.IntegrationMode=="experimental-additive"?"Additive (experimental)":"GTA stock fallback");
             Row(p,MenuKeyRow,742,52,"Open menu key",null);
             int menuKey=Array.IndexOf(MenuPreferences.MenuToggleKeys,Pending.MenuToggleKey);
@@ -175,21 +179,26 @@ namespace RichAudio.Settings.InGame
             p.Rect(24,802,572,60,PanelInset);
             p.Rect(24,802,3,60,Gold);
             string description=Descriptions[SelectedIndex];
-            if(SelectedIndex==RecordingRow)description=(AudioTestRecordingMode?
-                "Local WAVs: RichAudio and the selected output mix, including other apps. No microphone or uploads.":Descriptions[RecordingRow])+" "+RecordingDetail;
+            if(SelectedIndex==RecordingRow)description=openSoundMapAvailable?"Opens the available SoundMap viewer.":
+                (AudioTestRecordingMode?"Local WAVs: RichAudio and the selected output mix, including other apps. No microphone or uploads.":
+                Descriptions[RecordingRow])+" "+RecordingDetail;
+            if(SelectedIndex==7&&openSoundMapAvailable)
+                description="Stores the visibility preference for compatible profiles. Select Open SoundMap to open the viewer.";
+            if(status.NativeAudioOnly&&(SelectedIndex<=5||SelectedIndex==8))
+                description="Stores the selected preference for compatible audio profiles. GTA native audio is active.";
             if(SelectedIndex==ResetRow&&!CanApply)description=ResetAvailable?
                 "Recovers this configuration by preserving original bytes before saving validated defaults. The background service rechecks the file.":
                 "Settings recovery is unavailable for this configuration. No file or preference will be replaced.";
             p.Wrap(description,37,810,537,13,TextColor,3);
 
-            string recordingButton=AudioTestRecordingMode?(RecordingPending?"TEST PENDING":RecordingActive?"STOP AUDIO TEST":"RECORD AUDIO TEST"):
+            string recordingButton=openSoundMapAvailable?"OPEN SOUNDMAP":AudioTestRecordingMode?(RecordingPending?"TEST PENDING":RecordingActive?"STOP AUDIO TEST":"RECORD AUDIO TEST"):
                 (RecordingPending?"REC PENDING":RecordingActive?"STOP RECORDING":"START RECORDING");
             string[] buttons={"APPLY CHANGES","RESET DEFAULTS","BACK",recordingButton};
             for(int i=0;i<4;i++)
             {
                 int row=ApplyRow+i;float cx=24+(i%2)*290,cy=868+(i/2)*35;
                 bool selected=SelectedIndex==row;
-                bool locked=i==0&&!CanApply||i==1&&!CanApply&&!ResetAvailable||i==3&&(!RecordingAvailable||RecordingPending);
+                bool locked=i==0&&!CanApply||i==1&&!CanApply&&!ResetAvailable||i==3&&!openSoundMapAvailable&&(!RecordingAvailable||RecordingPending);
                 p.Rect(cx,cy,280,32,selected&&!locked?unchecked((int)0xF0524631):PanelInset);
                 if(selected)p.Rect(cx,cy,3,32,Gold);
                 string shown=locked?(i==0?"APPLY UNAVAILABLE":i==1?"RESET UNAVAILABLE":
@@ -199,7 +208,8 @@ namespace RichAudio.Settings.InGame
             }
             p.Text("ARROWS  Navigate     ENTER  Select     ESC  Close",31,939,12,Muted);
             string notice=Notice;
-            if(String.IsNullOrEmpty(notice))notice=Dirty?"Pending changes - Apply to save.":"Preferences saved. Active state is measured separately.";
+            if(String.IsNullOrEmpty(notice))notice=Dirty?"Pending changes - Apply to save.":
+                status.NativeAudioOnly?"GTA native audio active.":"Preferences saved. Active state is measured separately.";
             p.Wrap(notice,31,963,551,12,NoticeIsError?unchecked((int)0xFFE0A28B):GoldLight,2);
             lastFrame=new MenuFrame(p.Commands.ToArray(),p.Hits.ToArray());return lastFrame;
         }
@@ -208,10 +218,12 @@ namespace RichAudio.Settings.InGame
             float s,x,y;Viewport(width,height,out s,out x,out y);var p=new Painter(24*s,height-137*s,s,760);
             status=status??MenuStatus.Unavailable("Host status unavailable");
             p.Rect(0,0,470,112,Background);p.Rect(0,0,3,112,Gold);p.Text("RichAudio",15,10,21,Gold,true);
-            string active=status.StockAudioActive?"GTA stock audio":status.Available?Title(status.ActiveQuality)+" / "+status.ActiveAcceleration.ToUpperInvariant()+" / cap "+status.PathBudget+" paths":"Quality / backend unavailable";
+            string active=status.NativeAudioOnly?"GTA native audio only":status.StockAudioActive?"GTA stock audio":status.Available?Title(status.ActiveQuality)+" / "+status.ActiveAcceleration.ToUpperInvariant()+" / cap "+status.PathBudget+" paths":"Quality / backend unavailable";
             p.Text(active,15,40,18,TextColor);
-            string detail=!String.IsNullOrEmpty(status.FallbackReason)?"Fallback: "+status.FallbackReason:status.Available?status.Detail:status.Detail;
-            p.Wrap(detail,15,70,435,14,Muted,2);
+            bool hasSettingsStatus=!String.IsNullOrEmpty(status.SettingsDetail);
+            if(hasSettingsStatus)p.Wrap(status.SettingsDetail,15,62,435,12,GoldLight,1);
+            string detail=!String.IsNullOrEmpty(status.FallbackReason)?"Fallback: "+status.FallbackReason:status.Detail;
+            p.Wrap(detail,15,hasSettingsStatus?79:70,435,14,Muted,hasSettingsStatus?1:2);
             return new MenuFrame(p.Commands.ToArray(),new HitRegion[0]);
         }
         private static bool qualityExperimental(string quality){return quality=="quality"||quality=="max";}

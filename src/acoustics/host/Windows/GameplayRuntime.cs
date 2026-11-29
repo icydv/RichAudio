@@ -40,6 +40,18 @@ namespace RichAudio.Beacon.Windows {
   internal bool Expired(long now,long started,long frequency){return now-started>frequency*10&&(expires==0||now>=expires);}
  }
 
+ internal enum GameplayPlaybackRoute { Normal, AuthoredFixture, PrivatePowertrain }
+ internal static class MountedWorldAudioGate {
+  internal const string UnverifiedReason="RichAudio playback blocked: the mounted world and renderer have not been verified.";
+  internal static string BlockReason(PlayableConfiguration config,GameplayPlaybackRoute route){
+   if(config.DiscardEnvironmentalOutput||config.TransportValidationOnly||route==GameplayPlaybackRoute.AuthoredFixture)return null;
+   // This dedicated host mode has its own package admission and private controls.
+   if(route==GameplayPlaybackRoute.PrivatePowertrain&&config.Shvdne&&config.PowertrainVoice=="bati-player-on-adder")return null;
+   // No supported mounted-world authority is wired here. Cache, settings and
+   // renderer status files cannot authorize ordinary physical game output.
+   return UnverifiedReason;
+  }
+ }
  public sealed class GameplayRuntime {
   readonly ManualResetEvent wake=new ManualResetEvent(false);readonly bool fixture,batiDemo,recordingAuthorized,loopbackAuthorized;volatile bool stopping,story,demoFaulted,transportArmed,transportRetired;Thread thread;Process host;OwnedProcessJob job;GameplayPublisher publisher;PlayableConfiguration configuration;AcousticSettings settings;
   OwnedProcessLifetime ownedHost;EventWaitHandle ownedStop;
@@ -86,16 +98,23 @@ namespace RichAudio.Beacon.Windows {
     int pid=Process.GetCurrentProcess().Id;lease=new Mutex(false,"Local\\RichAudio.Playable01."+pid);try{leaseOwned=lease.WaitOne(0);}catch(AbandonedMutexException){leaseOwned=true;}if(!leaseOwned)throw new InvalidOperationException("another owned gameplay runtime already exists");
     Volatile.Write(ref configuration,c);publisher=new GameplayPublisher(session);publisher.Start();
     if(c.DiscardEnvironmentalOutput||c.TransportValidationOnly){lifecycleDirectory=Path.Combine(c.Root,".local","gameplay",session);using(var owner=Process.GetCurrentProcess())Record("runtime-ready","validated-package-and-ownership",GameplayLifecycle01.Identity(owner));}
-    if(batiDemo){RunBati(c,p.ManifestSha256);return;}
+     var route=fixture?GameplayPlaybackRoute.AuthoredFixture:GameplayPlaybackRoute.Normal;
+     if(batiDemo&&MountedWorldAudioGate.BlockReason(c,route)==null){RunBati(c,p.ManifestSha256);return;}
     while(!stopping){
      try{
       var s=AcousticSettingsStore.Load(c.Root,AcousticSettingsStore.DefaultPath(c.Root));Volatile.Write(ref settings,s);
-      bool storyNow=story,requested=storyNow&&(c.TransportValidationOnly?transportArmed:s.RichAudioEnabled&&s.IntegrationMode=="experimental-additive");
+      string playbackBlock=MountedWorldAudioGate.BlockReason(c,route);
+      bool storyNow=story,requested=storyNow&&playbackBlock==null&&
+       (c.WorldPreparationObservation||(c.TransportValidationOnly?transportArmed:s.RichAudioEnabled&&s.IntegrationMode=="experimental-additive"));
       if(lastStory!=storyNow||lastSettingsRevision!=s.Revision||lastRequested!=requested){
-       Record("supervisor-state",requested?"requested":storyNow?"settings-stock-fallback":"story-not-ready",new{storyReady=storyNow,enabled=s.RichAudioEnabled,mode=s.IntegrationMode,revision=s.Revision});
+       Record("supervisor-state",requested?"requested":!storyNow?"story-not-ready":playbackBlock!=null?"mounted-world-unverified":"settings-stock-fallback",new{storyReady=storyNow,enabled=s.RichAudioEnabled,mode=s.IntegrationMode,revision=s.Revision});
        lastStory=storyNow;lastSettingsRevision=s.Revision;lastRequested=requested;
       }
-      if(!requested){StopHost(storyNow?"settings-stock-fallback":"story-not-ready");state=storyNow?"GTA stock fallback":"waiting for offline Story Mode";PublishFallback(c,s,state);}
+      if(!requested){
+       StopHost(!storyNow?"story-not-ready":playbackBlock!=null?"mounted-world-unverified":"settings-stock-fallback");
+       state=storyNow?(playbackBlock??"GTA stock fallback"):"waiting for offline Story Mode";
+       PublishFallback(c,s,state);
+      }
       else if(host==null){long now=Stopwatch.GetTimestamp();while(faults.Count>0&&now-faults.Peek()>Stopwatch.Frequency*600)faults.Dequeue();
        if((c.DiscardEnvironmentalOutput||c.TransportValidationOnly)&&attempts>0||faults.Count>=3){state="GTA stock fallback: recovery budget exhausted";PublishFallback(c,s,state);}
        else if(now>=nextAttempt)StartHost(c,p.ManifestSha256);

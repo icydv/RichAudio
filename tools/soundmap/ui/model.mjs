@@ -1,5 +1,6 @@
 // Browser-only presentation of copied solver evidence. No ray tracing, game calls or audio.
 import {SOUND_MAP_WIRE,geometryWireBudget} from './wire-limits.mjs';
+import {PASSIVE_LEASE_MS,freshNearbyVehicles,validNearbyVehicles} from './passive-vehicles.mjs';
 export const MODEL_SPACE = 'research-rh-z-up-metres-v1';
 export const LIMITS = Object.freeze({ surfaces:128, paths:256, sources:32, cachedGenerations:4,
   contextBytes:4*1024*1024, contextTiles:64, contextVertices:8192, contextFaces:8192, visibleContextTiles:8 });
@@ -41,6 +42,7 @@ export function checkPassive(p){
   if(p.listener.valid)fail(isPoint(p.listener.position)&&isPoint(p.listener.forward)&&isPoint(p.listener.up),'Invalid passive listener pose');
   fail(p.listener.velocity==null||isPoint(p.listener.velocity),'Invalid passive velocity');
   fail(p.geometry==null&&p.paths==null&&p.sources==null,'Passive listener must not carry acoustic evidence');
+  if(Object.hasOwn(p,'nearbyVehicles'))fail(validNearbyVehicles(p.nearbyVehicles),'Invalid nearby vehicle observations');
   return immutable(p);
 }
 export class PassiveState {
@@ -59,7 +61,7 @@ export class PassiveState {
     if(!this.frame)return {state:'unavailable',message:'Waiting for passive camera tracking or an acoustic worker',expired:true,ageMs:null};
     const ageMs=Math.max(0,now-this.receivedAt);
     if(!this.frame.listener.valid)return {state:'invalid',message:'Passive camera unavailable · '+(this.frame.listener.reason||this.frame.reason||'invalid observation'),expired:true,ageMs};
-    if(ageMs>500)return {state:'stale',message:'Passive camera stale · acoustic processing inactive',expired:true,ageMs};
+    if(ageMs>PASSIVE_LEASE_MS)return {state:'stale',message:'Passive camera stale · acoustic processing inactive',expired:true,ageMs};
     return {state:'passive',message:'Passive camera tracking · acoustic processing inactive',expired:false,ageMs};
   }
 }
@@ -67,8 +69,13 @@ export function presentation(acoustic,passive,now,connected=true){
   const h=acoustic.health(now,connected),f=acoustic.frame;
   const modelKey='model:'+acoustic.streamId+':'+acoustic.sessionId+':'+JSON.stringify(f?.calibration??null);
   if(acoustic.mode==='replay')return {kind:'replay',frame:f,geometry:acoustic.geometry,listener:f?.listener,health:h,coordinateKey:modelKey};
-  if(f&&connected&&h.ageMs<=500&&f.listener?.valid)return {kind:'acoustic',frame:f,geometry:acoustic.geometry,listener:f.listener,health:h,coordinateKey:modelKey};
-  if(passive.frame)return {kind:'passive',frame:null,geometry:null,listener:passive.frame.listener,health:passive.health(now),coordinateKey:'native:'+passive.frame.streamId+':'+passive.frame.sessionId};
+  if(f&&connected&&h.ageMs<=500&&f.listener?.valid)return {kind:'acoustic',frame:f,geometry:acoustic.geometry,listener:f.listener,health:h,coordinateKey:modelKey,
+    ...(f.liveVehicleVoices===undefined?{}:{liveVehicleVoices:f.liveVehicleVoices})};
+  if(passive.frame){
+    const {listener,nearbyVehicles,streamId,sessionId}=passive.frame,health=passive.health(now);
+    return {kind:'passive',frame:null,geometry:null,listener,health,coordinateKey:'native:'+streamId+':'+sessionId,
+      ...(nearbyVehicles?{nearbyVehicles:freshNearbyVehicles(nearbyVehicles,health.ageMs,listener.valid)}:{})};
+  }
   return {kind:f?'stale-acoustic':'waiting',frame:null,geometry:null,listener:f?.listener,health:h,coordinateKey:f?'model:'+acoustic.streamId:'none'};
 }
 
@@ -84,12 +91,40 @@ export function checkGeometry(g) {
   }
   return immutable(g);
 }
+export function validLiveVehicleVoices(voices,sources) {
+  if(!Array.isArray(voices)||voices.length>5||!Array.isArray(sources)||sources.length>LIMITS.sources)return false;
+  const sourceGenerationStride=2**32;
+  const fields=['vehicle','model','context','observedGeneration','renderGeneration','operatingPoint','voice','engine','exhaust','appliedRoles'];
+  const usedVehicles=new Set(),usedSlots=new Set();
+  for(const v of voices){
+    if(!v||Object.keys(v).length!==fields.length||!fields.every(field=>Object.hasOwn(v,field)))return false;
+    const slot=typeof v.engine==='string'&&/^stock:slot([0-4]):engine$/.exec(v.engine)?.[1];
+    if(!slot||v.exhaust!==`stock:slot${slot}:exhaust`||usedSlots.has(slot)||
+      typeof v.vehicle!=='string'||!/^[\w:-]{1,64}$/.test(v.vehicle)||usedVehicles.has(v.vehicle)||
+      !Number.isInteger(v.model)||v.model<0||v.model>0xffffffff||!['player','npc'].includes(v.context)||
+      !Number.isSafeInteger(v.observedGeneration)||v.observedGeneration<1||
+      !Number.isInteger(v.renderGeneration)||v.renderGeneration<1||v.renderGeneration>0xffffffff||
+      !Number.isFinite(v.operatingPoint)||v.operatingPoint<0||v.operatingPoint>1||
+      typeof v.voice!=='string'||!/^[\w .-]{1,64}$/.test(v.voice)||
+      !Array.isArray(v.appliedRoles)||v.appliedRoles.length>2||!v.appliedRoles.every(role=>role==='engine'||role==='exhaust')||
+      new Set(v.appliedRoles).size!==v.appliedRoles.length)return false;
+    for(const role of v.appliedRoles){
+      const matches=sources.filter(source=>source?.id===v[role]);
+      const source=matches[0];
+      if(matches.length!==1||source.valid!==true||!Number.isSafeInteger(source.generation)||source.generation<=0||
+        source.generation%sourceGenerationStride!==v.renderGeneration)return false;
+    }
+    usedSlots.add(slot);usedVehicles.add(v.vehicle);
+  }
+  return true;
+}
 export function checkFrame(f) {
   fail(f?.schemaVersion===1&&ident(f.sessionId)&&Number.isSafeInteger(f.sequence)&&f.sequence>=0,'Unsupported frame identity');
   fail(f.streamId===undefined||ident(f.streamId),'Unsupported frame stream identity');
   fail(Array.isArray(f.paths)&&f.paths.length<=LIMITS.paths&&Array.isArray(f.sources)&&f.sources.length<=LIMITS.sources,'Visual frame budget exceeded');
   fail(!f.listener?.valid||isPoint(f.listener.position),'Invalid listener pose');
   for(const s of f.sources)fail(!s.position||isPoint(s.position),'Invalid source pose');
+  if(f.liveVehicleVoices!==undefined)fail(validLiveVehicleVoices(f.liveVehicleVoices,f.sources),'Invalid live vehicle voices');
   if(f.renderedVoices!==undefined){
     const name=value=>typeof value==='string'&&/^[\w:.-]{1,96}$/.test(value);
     fail(Array.isArray(f.renderedVoices)&&f.renderedVoices.length<=5&&f.renderedVoices.every(v=>

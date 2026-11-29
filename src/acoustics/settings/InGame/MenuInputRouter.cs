@@ -80,6 +80,13 @@ namespace RichAudio.Settings.InGame
             }
             if(!previousVisible)ResetNavigation(navigationHeld);
             previousVisible=true;
+            // A fresh close can interrupt opening while edit controls are
+            // still held. An inherited Back press remains gated by its edge.
+            if(navigationHeld[(int)MenuInput.Back]&&!previousNavigation[(int)MenuInput.Back])
+            {
+                previousVisible=false;ResetNavigation(navigationHeld);
+                return new MenuInputResult(false,true,null,true);
+            }
             if(!navigationArmed)
             {
                 bool released=true;
@@ -88,12 +95,7 @@ namespace RichAudio.Settings.InGame
                 return new MenuInputResult(false,false,null,true);
             }
 
-            // Back takes precedence over Accept, and neither repeats while held.
-            if(navigationHeld[(int)MenuInput.Back]&&!previousNavigation[(int)MenuInput.Back])
-            {
-                previousVisible=false;ResetNavigation(navigationHeld);
-                return new MenuInputResult(false,true,null,true);
-            }
+            // Accept never repeats while held.
             MenuInput? action=null;
             if(navigationHeld[(int)MenuInput.Accept]&&!previousNavigation[(int)MenuInput.Accept])
                 action=MenuInput.Accept;
