@@ -125,6 +125,21 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
  const [mode,...args]=process.argv.slice(2);if(mode==='plan'){const [catalogPath,catalogSHA256,output,gameRoot,validationEpochUtc01=null]=args,catalog=readJson(catalogPath,catalogSHA256),manifest=path.join(output,'manifest.json');let previous;try{previous=readJson(manifest);}catch{}const plan=buildWarmupPlan(catalog,catalogSHA256,{gameRoot,previous,validationEpochUtc01});atomic(manifest,plan);atomic(path.join(output,'summary.json'),warmupSummary(plan,'planned-no-geometry-export'));}
  else if(mode==='revalidate'){const [manifest,archive,archiveSHA256,catalogPath,catalogSHA256,validationEpochUtc01=null,selectionPath=null]=args,plan=revalidateArchive(readJson(manifest),archive,archiveSHA256,catalogPath,catalogSHA256,validationEpochUtc01==='-'?null:validationEpochUtc01||null,selectionPath?readJson(selectionPath):null);atomic(manifest,plan);atomic(path.join(path.dirname(manifest),'summary.json'),warmupSummary(plan));}
  else if(mode==='accept'){const [manifest,batchPath,catalogPath,catalogSHA256]=args,plan=acceptBatch(readJson(manifest),readJson(batchPath),catalogPath,catalogSHA256);atomic(manifest,plan);atomic(path.join(path.dirname(manifest),'summary.json'),warmupSummary(plan));}
+ else if(mode==='accept-cold-wave'){
+  const [manifest,proof,catalogPath,catalogSHA256,epoch]=args,plan=readJson(manifest),rows=readJson(proof);
+  if(!Array.isArray(rows)||!rows.length||rows.length>12||epoch!==plan.ValidationEpochUtc01)throw Error('Bounded current archive wave required');
+  const archives=new Map();
+  for(const {Receipt,Archive,SHA256} of rows){
+   const batch=readJson(Receipt);
+   if(batch.Archive!==Archive||batch.BeforeSHA256!==SHA256||batch.AfterSHA256!==SHA256||
+      (archives.has(Archive)&&archives.get(Archive)!==SHA256))throw Error('Archive wave digest differs');
+   archives.set(Archive,SHA256);
+   acceptBatch(plan,batch,catalogPath,catalogSHA256);
+  }
+  for(const [archive,hash] of archives)revalidateArchive(plan,archive,hash,catalogPath,catalogSHA256,epoch);
+  atomic(manifest,plan);
+  atomic(path.join(path.dirname(manifest),'summary.json'),warmupSummary(plan));
+ }
  else if(mode==='upgrade-analytic'){
   const [manifest,allowedRoot,catalogPath,catalogSHA256,maximumMilliseconds='900000',archive=null,archiveHash=null,selectionPath=null]=args,{backfillAnalyticManifest01}=await import('./analytic-backfill01.mjs'),initial=readJson(manifest),base=initial.BaseInputFingerprint01??initial.InputFingerprint,selection=selectionPath?readJson(selectionPath):null;
   if(selection&&(!Array.isArray(selection)||!selection.length||selection.length>262144||new Set(selection).size!==selection.length||selection.some(id=>!initial.Resources.some(r=>r.Id===id&&r.PhysicalArchive===archive))))throw Error('exact archive resource selection required');

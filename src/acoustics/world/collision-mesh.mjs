@@ -18,7 +18,24 @@ export function determinant3(m){matrix(m);return m[0]*(m[5]*m[10]-m[6]*m[9])-m[1
 export function transformPoint(point,transform){const p=vector(point),m=matrix(transform);return [0,1,2].map(j=>finite(p[0]*m[j]+p[1]*m[4+j]+p[2]*m[8+j]+m[12+j]));}
 export function resourcePoint(vertex,center,leafToRoot){let p=vector(vertex).map((v,i)=>v+vector(center)[i]);for(const m of leafToRoot)p=transformPoint(p,m);return p;}
 const bounds=vertices=>({min:[0,1,2].map(i=>Math.min(...vertices.map(v=>v[i]))),max:[0,1,2].map(i=>Math.max(...vertices.map(v=>v[i])))});
-function mergeBounds(a,b){return a?{min:a.min.map((v,i)=>Math.min(v,b.min[i])),max:a.max.map((v,i)=>Math.max(v,b.max[i]))}:structuredClone(b);}
+function mergeBounds(target,source){
+ if(!target)return {min:source.min.slice(),max:source.max.slice()};
+ for(let axis=0;axis<3;axis++){
+  target.min[axis]=Math.min(target.min[axis],source.min[axis]);
+  target.max[axis]=Math.max(target.max[axis],source.max[axis]);
+ }
+ return target;
+}
+function validatedResourcePoint(vertex,center,chain){
+ if(!vertex)fail('vector');
+ let position=[vertex[0]+center[0],vertex[1]+center[1],vertex[2]+center[2]];
+ for(const m of chain){
+  const [x,y,z]=position;
+  finite(x);finite(y);finite(z);
+  position=[finite(x*m[0]+y*m[4]+z*m[8]+m[12]),finite(x*m[1]+y*m[5]+z*m[9]+m[13]),finite(x*m[2]+y*m[6]+z*m[10]+m[14])];
+ }
+ return position;
+}
 const sub=(a,b)=>a.map((v,i)=>v-b[i]),add=(a,b)=>a.map((v,i)=>v+b[i]),dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 export function triangleNormal(positions){const n=cross(sub(positions[1],positions[0]),sub(positions[2],positions[0])),length=Math.hypot(...n);return length>1e-12?n.map(v=>v===0?0:v/length):null;}
 // Four native indices encode alternating diagonal corners, not an AABB.
@@ -29,12 +46,13 @@ export function boxSurface(indexedPoints){
  for(const face of faces)for(const ids of [[face[0],face[1],face[2]],[face[0],face[2],face[3]]]){const positions=ids.map(i=>points[i]),n=triangleNormal(positions);if(n&&dot(n,sub(positions[0],center))<0)[positions[1],positions[2]]=[positions[2],positions[1]];result.push(positions);}return result;
 }
 function transformedEnvelope(lo,hi,center,chain){lo=vector(lo);hi=vector(hi);if(lo.some((v,i)=>v>hi[i]))fail('envelope bounds');return bounds(Array.from({length:8},(_,mask)=>resourcePoint(lo.map((v,i)=>(mask>>i)&1?hi[i]:v),center,chain)));}
-export function convertCollision(raw,{chunkTriangles=meshLimits.chunkTriangles,cellSize=64}={}){
+export function convertCollision(raw,{chunkTriangles=meshLimits.chunkTriangles,cellSize=64,trackNativeBounds=false}={}){
  if(raw?.schema!==1||raw.kind!=='CodeWalkerYbnMesh'||!raw.source||raw.source.coordinateSpace!=='resource-root'||raw.source.placement!=='unresolved-static-vs-archetype-local')fail('collision identity');
  if(typeof raw.source.archive!=='string'||raw.source.archive.length<1||raw.source.archive.length>1024||typeof raw.source.entry!=='string'||raw.source.entry.length<1||raw.source.entry.length>8192||typeof raw.source.sha256!=='string'||!/^[a-f0-9]{64}$/.test(raw.source.sha256))fail('source identity');
  if(!Array.isArray(raw.nodes)||raw.nodes.length<1||raw.nodes.length>meshLimits.nodes)fail('nodes limit');
  integer(chunkTriangles,meshLimits.chunkTriangles,'chunk triangle limit');if(!chunkTriangles||!Number.isFinite(cellSize)||cellSize<1||cellSize>1024)fail('spatial settings');
  const nodeMetadata=[],triangles=[],unknownRegions=[],unsupported=Object.create(null),nodes=new Map();let totalVertices=0,totalPolygons=0,oracleSamples=0,oracleMaxError=0,nativeTriangles=0,boxPolygons=0,degenerateTriangles=0;
+ const nativeIndexedBounds=trackNativeBounds?{min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]}:null;
  for(let ni=0;ni<raw.nodes.length;ni++){
   const n=raw.nodes[ni];if(typeof n.id!=='string'||!/^n[0-9]+$/.test(n.id)||nodes.has(n.id))fail('node identity');
   if(n.parent!==null&&!nodes.has(n.parent))fail('parent must precede child');matrix(n.transform);
@@ -58,7 +76,13 @@ export function convertCollision(raw,{chunkTriangles=meshLimits.chunkTriangles,c
    const materialSlot=integer(p.materialSlot,materials.length-1,'material slot'),material=materials[materialSlot];
    const type=integer(material.type,255,'material type'),data1=integer(material.data1,0xffffffff,'material data1'),data2=integer(material.data2,0xffffffff,'material data2');
    if((data1&255)!==type)fail('material type mismatch');
-   const points=indices.map(i=>resourcePoint(vertices[i],center,chain));if(p.family==='Triangle'&&mirrored)[points[1],points[2]]=[points[2],points[1]];
+   // Vertices, center and every matrix in this chain were validated above.
+   const points=indices.map(i=>validatedResourcePoint(vertices[i],center,chain));
+   if(nativeIndexedBounds)for(const point of points)for(let axis=0;axis<3;axis++){
+    nativeIndexedBounds.min[axis]=Math.min(nativeIndexedBounds.min[axis],point[axis]);
+    nativeIndexedBounds.max[axis]=Math.max(nativeIndexedBounds.max[axis],point[axis]);
+   }
+   if(p.family==='Triangle'&&mirrored)[points[1],points[2]]=[points[2],points[1]];
    const surfaces=p.family==='Box'?boxSurface(points):[points];if(p.family==='Box')boxPolygons++;else nativeTriangles++;
    for(const positions of surfaces){const normal=triangleNormal(positions);if(!normal)degenerateTriangles++;triangles.push({positions,normal,materialType:type,materialSlot,data1,data2,node:ni,polygon:pi});metadata.triangles++;if(triangles.length>meshLimits.triangles)fail('triangle limit');}
   }
@@ -76,7 +100,9 @@ export function convertCollision(raw,{chunkTriangles=meshLimits.chunkTriangles,c
   }
   chunks.push(chunk);
  }
- return {schema:1,kind:'RichAudioCollisionMesh',source:structuredClone(raw.source),coordinateSpace:'resource-root',placement:'unresolved-static-vs-archetype-local',coverage:'triangle-and-box-surfaces-incomplete',unsupported,unknownRegions,counts:{nodes:raw.nodes.length,vertices:totalVertices,polygons:totalPolygons,triangles:triangles.length,nativeTriangles,boxPolygons,degenerateTriangles,oracleSamples,oracleMaxError},nodes:nodeMetadata,bounds:assetBounds,cellSize,cells:Object.fromEntries([...cells].map(([k,v])=>[k,[...v]])),overflowChunks:[...overflow],chunks};
+ const result={schema:1,kind:'RichAudioCollisionMesh',source:structuredClone(raw.source),coordinateSpace:'resource-root',placement:'unresolved-static-vs-archetype-local',coverage:'triangle-and-box-surfaces-incomplete',unsupported,unknownRegions,counts:{nodes:raw.nodes.length,vertices:totalVertices,polygons:totalPolygons,triangles:triangles.length,nativeTriangles,boxPolygons,degenerateTriangles,oracleSamples,oracleMaxError},nodes:nodeMetadata,bounds:assetBounds,cellSize,cells:Object.fromEntries([...cells].map(([k,v])=>[k,[...v]])),overflowChunks:[...overflow],chunks};
+ if(trackNativeBounds)result.nativeIndexedBounds=nativeTriangles||boxPolygons?nativeIndexedBounds:null;
+ return result;
 }
 export function encodeChunk(triangles){
  if(!Array.isArray(triangles)||triangles.length>meshLimits.chunkTriangles)fail('chunk size');const stride=96,buffer=Buffer.alloc(24+stride*triangles.length);buffer.write('RACMESH1',0,'ascii');buffer.writeUInt32LE(1,8);buffer.writeUInt32LE(stride,12);buffer.writeUInt32LE(triangles.length,16);

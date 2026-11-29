@@ -13,6 +13,8 @@ param(
  [ValidatePattern('^[a-f0-9]{32}$')][string]$ParentInvocationId='',
  [string]$ObservationNotBeforeUtc='',
  [switch]$RequireCachedGeometry,
+ [ValidateSet(0,2,3,4)][int]$OfflineArchiveWorkers=0,
+ [ValidateSet(128,256)][int]$OfflineArchiveBatchSize=256,
  [string]$RetainedReadinessPosePath='',
  [switch]$PlanOnly
 )
@@ -35,8 +37,8 @@ if(!$ObservationNotBeforeUtc){$ObservationNotBeforeUtc=[DateTimeOffset]::UtcNow.
 $script:phaseMetrics=New-Object Collections.Generic.List[object]
 function Metrics {Json (Join-Path $output 'startup-metrics01.json') ([ordered]@{Schema=1;Kind='RichAudioWorldStartupMetrics01';RunId=$runId;ElapsedSeconds=$clock.Elapsed.TotalSeconds;Phases=$script:phaseMetrics.ToArray();GameLaunched=$false;EndpointOpened=$false;PhysicalDiskIoMeasured=$false;FullWorldReady=$false})}
 function Literal([string]$Text){return "'"+$Text.Replace("'","''")+"'"}
-function Json([string]$Path,$Value){$pending=$Path+'.pending-'+$runId;[IO.File]::WriteAllText($pending,(ConvertTo-Json -InputObject $Value -Depth 16 -Compress),(New-Object Text.UTF8Encoding($false)));if([IO.File]::Exists($Path)){[IO.File]::Replace($pending,$Path,[NullString]::Value)}else{[IO.File]::Move($pending,$Path)}}
-function Status([string]$State,[string]$Detail){Json $statusPath ([ordered]@{Schema=1;RunId=$runId;State=$State;Detail=$Detail;ElapsedSeconds=[Math]::Round($clock.Elapsed.TotalSeconds,3);Completed=$false;Resumable=$true;GameWrites=$false;EndpointOpened=$false;RuntimeReplacementImplemented=$false})}
+function Json([string]$Path,$Value){[void](Write-CatalogAtomicJson -PrivateRoot $output -Path $Path -Value $Value -Depth 16)}
+function Status([string]$State,[string]$Detail){Json $statusPath ([ordered]@{Schema=1;RunId=$runId;SupervisorBatchId=[string]$env:RICHAUDIO_WORLD_BATCH_ID;ParentInvocationId=$ParentInvocationId;State=$State;Detail=$Detail;ElapsedSeconds=[Math]::Round($clock.Elapsed.TotalSeconds,3);Completed=$false;Resumable=$true;GameWrites=$false;EndpointOpened=$false;RuntimeReplacementImplemented=$false})}
 function RunOwned([string]$Command,[string]$Phase){
  if(Test-Path -LiteralPath $cancel){throw 'World preparation cancelled; checkpoints retained.'}
  if($clock.Elapsed.TotalSeconds -ge $MaximumSeconds){$script:budgetExhausted=$true;throw 'World preparation deadline; checkpoints retained.'}
@@ -45,7 +47,8 @@ function RunOwned([string]$Command,[string]$Phase){
  $framework=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
  $remaining=[Math]::Max(0.1,$MaximumSeconds-$clock.Elapsed.TotalSeconds)
  $commandWithLocation='Set-Location -LiteralPath '+(Literal $repo)+';'+$Command
- $result=Invoke-PreparationProcess -Executable $framework -CommandText $commandWithLocation -PrivateRoot $output -StageOutput $stageOutput -CancellationPath $cancel -MaximumSeconds $remaining -MaximumMemoryMiB $MaximumMemoryMiB -MaximumOwnedProcesses 8
+ $processLimit=if($Phase -eq 'exporting-bounded-cold-archive-group'){16}else{8}
+ $result=Invoke-PreparationProcess -Executable $framework -CommandText $commandWithLocation -PrivateRoot $output -StageOutput $stageOutput -CancellationPath $cancel -MaximumSeconds $remaining -MaximumMemoryMiB $MaximumMemoryMiB -MaximumOwnedProcesses $processLimit
  $script:lastOwnedProcess=$result
  $phaseRecord=[ordered]@{Phase=$Phase;ElapsedSeconds=$result.ElapsedSeconds;PeakJobMemoryBytes=$result.PeakJobMemoryBytes;WorkMetrics01=$result.WorkMetrics01;ControlJoined=$result.ControlJoined;Completed=$result.Completed}
  $stdoutFile=Join-Path $stageOutput 'coordinator.stdout.log'
@@ -61,6 +64,113 @@ function Read-DriverPlan01 {
  if($view.Schema-ne1-or$view.ManifestSHA256-notmatch'^[a-f0-9]{64}$'-or$view.ManifestSHA256-cne(Get-PreparationHash (Join-Path $output 'manifest.json'))){throw 'Stale compact driver view; restart normal planning before counts or decoders.'}
  return $view
 }
+function Import-ColdArchiveGroups([string]$Manifest){
+ if($RetainedReadinessPosePath -or (Test-Path -LiteralPath (Join-Path $output 'initial-observation01.json'))){
+  throw 'Offline archive grouping requires an unattended cold build'
+ }
+ RunNode @('queue',$Manifest,(Join-Path $output 'initial-observation01.json'),$ObservationNotBeforeUtc) 'prioritizing-complete-world-queue'
+ $queue=Get-Content -LiteralPath (Join-Path $output 'queue.json') -Raw|ConvertFrom-Json
+ $batches=@(foreach($archiveGroup in $queue.Resources | Select-Object -First $MaximumResources | Group-Object -Property PhysicalArchive){
+  for($start=0;$start -lt $archiveGroup.Count;$start+=$OfflineArchiveBatchSize){
+   @{Archive=$archiveGroup.Name;Entries=@($archiveGroup.Group | Select-Object -Skip $start -First $OfflineArchiveBatchSize | ForEach-Object EntryPath)}
+  }
+ })
+ $exporter=Join-Path $repo 'tools\Export-InstalledCollision.ps1'
+ $width=$OfflineArchiveWorkers*3
+ $lastBatch=@{}
+ for($i=0;$i -lt $batches.Count;$i++){$lastBatch[$batches[$i].Archive]=$i}
+ $handles=@{};$archivePins=@{}
+ try{
+ for($offset=0;$offset -lt $batches.Count;$offset+=$width){
+  $lanes=@(for($lane=0;$lane -lt $OfflineArchiveWorkers;$lane++){,@()})
+  $laneCost=[double[]]::new($OfflineArchiveWorkers)
+  $wave=@($batches | Select-Object -Skip $offset -First $width)
+   for($i=0;$i -lt $wave.Count;$i++){
+    $batch=$wave[$i]
+    $physical=[IO.Path]::GetFullPath((Join-Path $game $batch.Archive))
+    if(!$physical.StartsWith($game+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Archive escaped game root'}
+    for($part=[IO.FileInfo]::new($physical);$part;$part=if($part -is [IO.FileInfo]){$part.Directory}else{$part.Parent}){
+     if($part.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked archive input refused'}
+    }
+    if(!$handles.ContainsKey($batch.Archive)){$handles[$batch.Archive]=[IO.File]::OpenRead($physical)}
+    $destination=Join-Path $output ('runs\'+$runId+'-cold-'+($offset+$i))
+    [IO.Directory]::CreateDirectory($destination)|Out-Null
+    $batch.Output=$destination
+    $batch.List=Join-Path $destination 'entry-list.json'
+    Json $batch.List $batch.Entries
+    # Account for the archive hash passes as well as the normalized resources.
+    $batch.EstimatedSeconds=2.0*($handles[$batch.Archive].Length / 1GB)+0.05*$batch.Entries.Count
+   }
+   foreach($batch in ($wave | Sort-Object {$_.EstimatedSeconds} -Descending -Stable)){
+    $lane=0
+    for($i=1;$i -lt $OfflineArchiveWorkers;$i++){
+     if($laneCost[$i] -lt $laneCost[$lane]){$lane=$i}
+    }
+    $lanes[$lane]+=$batch
+    $laneCost[$lane]+=$batch.EstimatedSeconds
+   }
+   $work=Join-Path $output ('wave-'+$runId+'-'+$offset+'.json')
+   Json $work @{Game=$game;Parser=$cw;Exporter=$exporter;Lanes=$lanes;ArchivePins=$archivePins}
+   $command='$p='+ (Literal $work) +';'+ @'
+ $wave=Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+ $body={
+       param($p,$ordinal)
+       $wave=Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+       $game=$wave.Game;$cw=$wave.Parser;$exporter=$wave.Exporter;$batches=$wave.Lanes[$ordinal]
+       $ErrorActionPreference='Stop'
+       $repo=Split-Path (Split-Path $exporter -Parent) -Parent
+       $pins=@((Join-Path $game 'GTA5_Enhanced.exe'),(Join-Path $repo 'src/acoustics/startup/CodeWalkerInitialization01.psm1'),(Join-Path $repo 'src/acoustics/world/CodeWalkerCollisionAdapter.cs'))
+       $pins+=@('CodeWalker.Core.dll','SharpDX.dll','SharpDX.Mathematics.dll' | ForEach-Object {Join-Path $cw $_})
+       $held=[Collections.Generic.List[IO.FileStream]]::new()
+       try{
+          foreach($pin in $pins){$held.Add([IO.File]::OpenRead($pin))}
+          $pinsByArchive=@{}
+          foreach($entry in $wave.ArchivePins.PSObject.Properties){$pinsByArchive[$entry.Name]=$entry.Value}
+          $session=@{GameRoot=$game;CodeWalkerRoot=$cw;Initialized=$false;HeldArchiveBeforeSHA256=$pinsByArchive}
+          $script=[scriptblock]::Create([IO.File]::ReadAllText($exporter))
+          foreach($batch in $batches){
+             & $script -GameRoot $game -CodeWalkerRoot $cw -Archive $batch.Archive -EntryListPath $batch.List -OutputRoot $batch.Output -ExportScriptPath $exporter -ParserSession $session -HashArchive -LoadKeys | Out-Null
+          }
+       }finally{foreach($stream in $held){$stream.Dispose()}}
+ }
+ $jobs=@(for($lane=0;$lane -lt $wave.Lanes.Count;$lane++){
+    if(!$wave.Lanes[$lane].Count){continue}
+    $command='& {'+$body.ToString()+'} '''+$p.Replace("'","''")+''' '+$lane
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $child=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -WindowStyle Hidden -PassThru -RedirectStandardOutput ($p+'.'+$lane+'.out') -RedirectStandardError ($p+'.'+$lane+'.err')
+    $null=$child.Handle
+    $child
+ })
+ $failed=@()
+ foreach($job in $jobs){
+    $job.WaitForExit()
+    if($job.ExitCode -ne 0){$failed+=@{Id=$job.Id;Code=$job.ExitCode}}
+    $job.Dispose()
+ }
+ if($failed.Count){throw ('Grouped archive exporter did not complete: '+($failed|ConvertTo-Json -Compress))}
+'@
+   RunOwned $command 'exporting-bounded-cold-archive-group'
+   $proof=@(foreach($batch in $wave){
+    $receipt=Join-Path $batch.Output 'batch-receipt.json'
+    $before=Get-Content -LiteralPath $receipt -Raw|ConvertFrom-Json
+    if($before.Archive -ine $batch.Archive -or !$before.ArchiveUnchanged -or $before.BeforeSHA256 -cne $before.AfterSHA256){throw 'Grouped archive receipt differs'}
+    @{Receipt=$receipt;Archive=$before.Archive;SHA256=$before.AfterSHA256}
+   })
+   $proofPath=Join-Path $output ('wave-proof-'+$runId+'-'+$offset+'.json')
+   Json $proofPath $proof
+   RunNode @('accept-cold-wave',$Manifest,$proofPath,$catalog,$ResolvedCatalogSHA256,$ObservationNotBeforeUtc) 'binding-verified-cold-archive-group'
+   foreach($archive in @($proof.Archive | Select-Object -Unique)){
+    if($lastBatch[$archive] -lt ($offset+$wave.Count)){
+     $handles[$archive].Dispose()
+     $handles.Remove($archive)
+     $archivePins.Remove($archive)
+    }else{
+     $archivePins[$archive]=($proof | Where-Object Archive -EQ $archive | Select-Object -First 1).SHA256
+    }
+   }
+ }
+ }finally{foreach($stream in $handles.Values){$stream.Dispose()}}
+}
 try{
  if($ResolvedCatalogSHA256 -notmatch '^[a-fA-F0-9]{64}$'){throw 'Pinned resolved catalogue SHA-256 required.'}
  $catalog=[IO.Path]::GetFullPath($ResolvedCatalogPath)
@@ -75,19 +185,21 @@ try{
  }
  if((Get-FileHash -LiteralPath (Join-Path $cw 'CodeWalker.Core.dll') -Algorithm SHA256).Hash -ne $resolved.InputBinding.CodeWalkerCoreSHA256){throw 'Trusted parser differs from resolved catalogue.'}
  if((Get-FileHash -LiteralPath (Join-Path $game 'GTA5_Enhanced.exe') -Algorithm SHA256).Hash -ne $resolved.InputBinding.GameExecutableSHA256){throw 'Game executable differs from resolved catalogue.'}
+ $cold=!(Test-Path -LiteralPath (Join-Path $output 'manifest.json'))
  RunNode @('plan',$catalog,$ResolvedCatalogSHA256,$output,$game,$ObservationNotBeforeUtc) 'preindexing-all-selected-ybn'
  if($PlanOnly){Status 'planned-no-geometry-export' 'Every selected YBN is indexed; geometry export was not run.';Get-Content -LiteralPath (Join-Path $output 'summary.json') -Raw;return}
  $manifestPath=Join-Path $output 'manifest.json';$processedThisRun=0
  $plan=Read-DriverPlan01
  $visitedArchives=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
- while($true){
+ if($OfflineArchiveWorkers -and $cold -and !$RequireCachedGeometry){Import-ColdArchiveGroups $manifestPath}
+ else {while($true){
   RunNode @('queue',$manifestPath,(Join-Path $output 'initial-observation01.json'),$ObservationNotBeforeUtc,$RetainedReadinessPosePath) 'prioritizing-complete-world-queue'
   $queue=[IO.File]::ReadAllText((Join-Path $output 'queue.json'))|ConvertFrom-Json
   $next=@($queue.Resources|Where-Object { !$visitedArchives.Contains([string]$_.PhysicalArchive) }|Select-Object -First 1)
   if(!$next.Count){break}
   if($processedThisRun -ge $MaximumResources){break}
   $archive=[string]$next[0].PhysicalArchive;$physical=Join-Path $game $archive
-  $hashCommand='$stream=[IO.File]::OpenRead('+(Literal $physical)+');$sha=[Security.Cryptography.SHA256]::Create();try{$h=([BitConverter]::ToString($sha.ComputeHash($stream))).Replace(''-'','''').ToLowerInvariant();[IO.File]::WriteAllText('+(Literal (Join-Path $output 'archive-hash.txt'))+',$h)}finally{$sha.Dispose();$stream.Dispose()}'
+  $hashCommand='$stream=[IO.FileStream]::new('+(Literal $physical)+',[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,64KB,[IO.FileOptions]::SequentialScan);$sha=[Security.Cryptography.SHA256]::Create();try{$h=([BitConverter]::ToString($sha.ComputeHash($stream))).Replace(''-'','''').ToLowerInvariant();[IO.File]::WriteAllText('+(Literal (Join-Path $output 'archive-hash.txt'))+',$h)}finally{$sha.Dispose();$stream.Dispose()}'
   RunOwned $hashCommand 'hashing-source-archive'
   $beforeHash=[IO.File]::ReadAllText((Join-Path $output 'archive-hash.txt')).Trim()
   $plan=Read-DriverPlan01
@@ -148,7 +260,7 @@ try{
   if($beforeHash -ne $afterHash){RunNode @('revalidate',$manifestPath,$archive,$afterHash,$catalog,$ResolvedCatalogSHA256) 'withdrawing-changed-source-checkpoints';Json (Join-Path $output 'catalog-source-change01.json') ([ordered]@{Schema=1;Kind='RichAudioCatalogSourceChange01';RefreshId=$runId;Archive=$archive;ArchiveSHA256=$afterHash;GameExecutableSHA256=$resolved.InputBinding.GameExecutableSHA256;GeneratedUtc=[DateTimeOffset]::UtcNow.ToString('o');State='fresh-catalogue-initialization-required'});throw 'Source archive changed during preparation; affected checkpoints invalidated.'}
   RunNode @('revalidate',$manifestPath,$archive,$afterHash,$catalog,$ResolvedCatalogSHA256,$ObservationNotBeforeUtc) 'binding-checkpoints-to-current-archive'
   if(!$pending.Count){[void]$visitedArchives.Add($archive)}
- }
+ }}
  # Per-archive upgrades already cover validated resources. A global retained-
  # receipt requalification here could promote unvisited rows after a budget cap.
  RunNode @('summarize',$manifestPath,'partial-or-selected-exterior-imported-with-explicit-gaps') 'saving-world-preparation-summary'

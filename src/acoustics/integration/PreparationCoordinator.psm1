@@ -158,7 +158,8 @@ function Invoke-PreparationProcess {
     $permit=Assert-CatalogPrivatePath $PrivateRoot (Join-Path $StageOutput ('start-permit-'+[Guid]::NewGuid().ToString('N')))
     # No stage code can create descendants until it has been assigned to the
     # kill-on-close Windows job. A stale permit is never reused.
-    $gated='$permit='+(ConvertTo-PreparationLiteral $permit)+';$gate=[Diagnostics.Stopwatch]::StartNew();while(![IO.File]::Exists($permit)){if($gate.Elapsed.TotalSeconds -gt 10){throw ''Preparation start permit expired''};Start-Sleep -Milliseconds 10};'+$CommandText
+    $workerPermit=Get-CatalogIOPath $permit
+    $gated='$permit='+(ConvertTo-PreparationLiteral $workerPermit)+';$gate=[Diagnostics.Stopwatch]::StartNew();while(![IO.File]::Exists($permit)){if($gate.Elapsed.TotalSeconds -gt 10){throw ''Preparation start permit expired''};Start-Sleep -Milliseconds 10};'+$CommandText
     $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gated))
     $process=$null;$assigned=$false;$state='failed';$watch=[Diagnostics.Stopwatch]::StartNew();$exitCode=$null;$controlJoined=$false;$peakJobMemoryBytes=$null;$workMetrics=$null
     try {

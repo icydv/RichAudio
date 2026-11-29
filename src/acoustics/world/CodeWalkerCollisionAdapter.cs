@@ -2,6 +2,8 @@
 // No vendor source is copied and no archive/file write API is called here.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 using System.Web.Script.Serialization;
 using CodeWalker.GameFiles;
 using SharpDX;
@@ -41,66 +43,138 @@ namespace RichAudio.World
         public static string Normalize(Bounds root, string archive, string entry, string hash, int bytes)
         {
             if (root == null) throw new InvalidOperationException("YBN bounds missing");
-            var nodes = new List<object>();
+            var json = new StringBuilder();
+            // Preserve the serializer's property order and numeric formatting.
+            // The normalized bytes are bound into the downstream cache index.
+            json.Append("{\"schema\":1,\"kind\":\"CodeWalkerYbnMesh\",\"source\":{\"archive\":");
+            String(json, archive).Append(",\"entry\":");
+            String(json, entry).Append(",\"sha256\":");
+            String(json, hash).Append(",\"bytes\":");
+            Integer(json, bytes).Append(",\"coordinateSpace\":\"resource-root\",\"placement\":\"unresolved-static-vs-archetype-local\",");
+            json.Append("\"transformConvention\":\"SharpDX-row-vector-leaf-to-root-center-before-transform\",");
+            json.Append("\"parser\":\"existing-trusted-local-CodeWalker-dev46\",\"worldPlacementVerified\":false},\"nodes\":[");
+            int nodes = 0;
             long vertices = 0, polygons = 0;
-            Visit(root, null, "root", 0, nodes, ref vertices, ref polygons);
-            var result = new
-            {
-                schema = 1, kind = "CodeWalkerYbnMesh",
-                source = new { archive, entry, sha256 = hash, bytes,
-                    coordinateSpace = "resource-root", placement = "unresolved-static-vs-archetype-local",
-                    transformConvention = "SharpDX-row-vector-leaf-to-root-center-before-transform",
-                    parser = "existing-trusted-local-CodeWalker-dev46", worldPlacementVerified = false },
-                nodes
-            };
-            return new JavaScriptSerializer { MaxJsonLength = 268435456, RecursionLimit = 128 }.Serialize(result);
+            Visit(root, null, "root", 0, json, ref nodes, ref vertices, ref polygons);
+            json.Append("]}");
+            if (json.Length > 268435456) throw new InvalidOperationException("Normalized resource exceeds character limit.");
+            return json.ToString();
         }
-        private static void Visit(Bounds bound, string parent, string transformSource, int depth,
-            List<object> nodes, ref long totalVertices, ref long totalPolygons)
+
+        [ThreadStatic]
+        private static JavaScriptSerializer stringSerializer;
+
+        private static StringBuilder String(StringBuilder json, string value)
         {
-            if (depth > 63 || nodes.Count >= 65536) throw new InvalidOperationException("Bounds tree limit");
-            string id = "n" + nodes.Count;
+            var serializer = stringSerializer ?? (stringSerializer = new JavaScriptSerializer());
+            return json.Append(serializer.Serialize(value));
+        }
+
+        private static StringBuilder Integer(StringBuilder json, long value)
+        {
+            return json.Append(value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private static StringBuilder Number(StringBuilder json, double value)
+        {
+            return json.Append(value.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        private static StringBuilder WriteVector(StringBuilder json, Vector3 v)
+        {
+            Number(json.Append('['), v.X).Append(',');
+            Number(json, v.Y).Append(',');
+            return Number(json, v.Z).Append(']');
+        }
+
+        private static void WriteGeometry(StringBuilder json, BoundGeometry geometry)
+        {
+            var vertices = geometry == null ? null : geometry.Vertices;
+            var polygons = geometry == null ? null : geometry.Polygons;
+            var materials = geometry == null ? null : geometry.Materials;
+            json.Append(",\"vertices\":[");
+            if (vertices != null) for (int i = 0; i < vertices.Length; i++)
+            {
+                if (i != 0) json.Append(',');
+                WriteVector(json, vertices[i]);
+            }
+            json.Append("],\"polygons\":[");
+            if (polygons != null) for (int i = 0; i < polygons.Length; i++)
+            {
+                if (i != 0) json.Append(',');
+                var p = polygons[i];
+                var triangle = p as BoundPolygonTriangle;
+                var box = p as BoundPolygonBox;
+                var sphere = p as BoundPolygonSphere;
+                var capsule = p as BoundPolygonCapsule;
+                var cylinder = p as BoundPolygonCylinder;
+                int slot = -1;
+                if (geometry.PolygonMaterialIndices != null && i < geometry.PolygonMaterialIndices.Length) slot = geometry.PolygonMaterialIndices[i];
+                if ((triangle != null || box != null) && (slot < 0 || materials == null || slot >= materials.Length)) throw new InvalidOperationException("Surface material reference missing");
+                if (triangle != null) json.Append("{\"family\":\"Triangle\"");
+                else String(json.Append("{\"family\":"), p == null ? "NullPolygon" : p.Type.ToString());
+                json.Append(",\"indices\":[");
+                var indices = p == null ? null : p.VertexIndices;
+                if (indices != null) for (int j = 0; j < indices.Length; j++)
+                {
+                    if (j != 0) json.Append(',');
+                    Integer(json, indices[j]);
+                }
+                Integer(json.Append("],\"materialSlot\":"), slot);
+                Number(json.Append(",\"radius\":"), sphere != null ? (double)sphere.sphereRadius : capsule != null ? (double)capsule.capsuleRadius : cylinder != null ? (double)cylinder.cylinderRadius : 0).Append('}');
+            }
+            json.Append("],\"materials\":[");
+            if (materials != null) for (int i = 0; i < materials.Length; i++)
+            {
+                if (i != 0) json.Append(',');
+                var material = materials[i];
+                Integer(json.Append("{\"type\":"), material.Data1 & 255u);
+                Integer(json.Append(",\"data1\":"), material.Data1);
+                Integer(json.Append(",\"data2\":"), material.Data2).Append('}');
+            }
+            json.Append("],\"oracleSamples\":[");
+            if (vertices != null) for (int i = 0; i < Math.Min(8, vertices.Length); i++)
+            {
+                if (i != 0) json.Append(',');
+                int vi = (int)((long)i * (vertices.Length - 1) / Math.Max(1, Math.Min(8, vertices.Length) - 1));
+                Integer(json.Append("{\"index\":"), vi);
+                WriteVector(json.Append(",\"positionInParent\":"), geometry.GetVertexPos(vi)).Append('}');
+            }
+            json.Append(']');
+        }
+
+        private static void Visit(Bounds bound, string parent, string transformSource, int depth,
+            StringBuilder json, ref int nodes, ref long totalVertices, ref long totalPolygons)
+        {
+            if (depth > 63 || nodes >= 65536) throw new InvalidOperationException("Bounds tree limit");
+            if (nodes != 0) json.Append(',');
+            string id = "n" + nodes.ToString(CultureInfo.InvariantCulture);
+            nodes++;
             var geometry = bound as BoundGeometry;
             var composite = bound as BoundComposite;
-            var vertices = new List<double[]>();
-            var polygons = new List<object>();
-            var materials = new List<object>();
-            var oracles = new List<object>();
             if (geometry != null)
             {
-                var vv = geometry.Vertices;
-                var pp = geometry.Polygons;
-                var mm = geometry.Materials;
-                totalVertices += vv == null ? 0 : vv.Length;
-                totalPolygons += pp == null ? 0 : pp.Length;
+                totalVertices += geometry.Vertices == null ? 0 : geometry.Vertices.Length;
+                totalPolygons += geometry.Polygons == null ? 0 : geometry.Polygons.Length;
                 if (totalVertices > 2000000 || totalPolygons > 2000000) throw new InvalidOperationException("Geometry count limit");
-                if (vv != null) foreach (var v in vv) vertices.Add(Vector(v));
-                if (mm != null) foreach (var m in mm) materials.Add(new { type = m.Data1 & 255u, data1 = m.Data1, data2 = m.Data2 });
-                if (pp != null) for (int i = 0; i < pp.Length; i++)
-                {
-                    var p = pp[i];
-                    var triangle = p as BoundPolygonTriangle;
-                    var box = p as BoundPolygonBox;
-                    var sphere = p as BoundPolygonSphere;
-                    var capsule = p as BoundPolygonCapsule;
-                    var cylinder = p as BoundPolygonCylinder;
-                    int slot = -1;
-                    if (geometry.PolygonMaterialIndices != null && i < geometry.PolygonMaterialIndices.Length) slot = geometry.PolygonMaterialIndices[i];
-                    if ((triangle != null || box != null) && (slot < 0 || mm == null || slot >= mm.Length)) throw new InvalidOperationException("Surface material reference missing");
-                    polygons.Add(new { family = triangle != null ? "Triangle" : (p == null ? "NullPolygon" : p.Type.ToString()),
-                        indices = p == null ? new int[0] : (p.VertexIndices ?? new int[0]), materialSlot = slot,
-                        radius = sphere != null ? (double)sphere.sphereRadius : capsule != null ? (double)capsule.capsuleRadius : cylinder != null ? (double)cylinder.cylinderRadius : 0 });
-                }
-                if (vv != null && vv.Length > 0) for (int i = 0; i < Math.Min(8, vv.Length); i++)
-                {
-                    int vi = (int)((long)i * (vv.Length - 1) / Math.Max(1, Math.Min(8, vv.Length) - 1));
-                    oracles.Add(new { index = vi, positionInParent = Vector(geometry.GetVertexPos(vi)) });
-                }
             }
-            nodes.Add(new { id, parent, type = bound.GetType().Name, transform = Array.ConvertAll(bound.Transform.ToArray(), v => (double)v), transformSource,
-                center = geometry == null ? new double[] { 0, 0, 0 } : Vector(geometry.CenterGeom),
-                vertices, polygons, materials, oracleSamples = oracles, unsupportedBound = geometry == null && composite == null,
-                declaredBounds = new { min = Vector(bound.BoxMin), max = Vector(bound.BoxMax) } });
+            String(json.Append("{\"id\":"), id);
+            String(json.Append(",\"parent\":"), parent);
+            String(json.Append(",\"type\":"), bound.GetType().Name);
+            json.Append(",\"transform\":[");
+            var transform = bound.Transform.ToArray();
+            for (int i = 0; i < transform.Length; i++)
+            {
+                if (i != 0) json.Append(',');
+                Number(json, transform[i]);
+            }
+            String(json.Append("],\"transformSource\":"), transformSource);
+            WriteVector(json.Append(",\"center\":"), geometry == null ? Vector3.Zero : geometry.CenterGeom);
+            WriteGeometry(json, geometry);
+            json.Append(",\"unsupportedBound\":").Append(geometry == null && composite == null ? "true" : "false");
+            WriteVector(json.Append(",\"declaredBounds\":{\"min\":"), bound.BoxMin);
+            WriteVector(json.Append(",\"max\":"), bound.BoxMax).Append("}}");
+            if (json.Length > 268435456) throw new InvalidOperationException("Normalized resource exceeds character limit.");
             if (composite == null || composite.Children == null || composite.Children.data_items == null) return;
             var children = composite.Children.data_items;
             var transforms = composite.ChildrenTransformation1 ?? composite.ChildrenTransformation2;
@@ -112,7 +186,7 @@ namespace RichAudio.World
                 if (!expected.Equals(child.Transform)) throw new InvalidOperationException("Parser child transform mismatch");
                 string basis = transforms == null || i >= transforms.Length ? "parser-identity-fallback" :
                     (composite.ChildrenTransformation1 != null ? "ChildrenTransformation1" : "ChildrenTransformation2");
-                Visit(child, id, basis, depth + 1, nodes, ref totalVertices, ref totalPolygons);
+                Visit(child, id, basis, depth + 1, json, ref nodes, ref totalVertices, ref totalPolygons);
             }
         }
     }

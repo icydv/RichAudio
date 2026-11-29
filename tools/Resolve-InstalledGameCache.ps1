@@ -14,7 +14,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9_]{1,64}$')][string]$VehicleModelFilter='',
     [string]$CatalogScriptPath='',
     [string]$RunId='',
-    [switch]$Worker
+    [string]$SharedCatalogueOutput, [switch]$Worker
 )
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $scriptPath=if($CatalogScriptPath){[IO.Path]::GetFullPath($CatalogScriptPath)}else{$PSCommandPath}
@@ -29,6 +29,7 @@ for($part=[IO.DirectoryInfo]::new($output);$null -ne $part;$part=$part.Parent){i
 $lifecyclePath=Join-Path $repo 'src\acoustics\startup\CatalogLifecycle.psm1'
 Import-Module (New-Module -Name RichAudioResolvedCatalogLifecycle -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText($lifecyclePath)))) -Force
 function Json([string]$Path,$Value,[int]$Depth=14){
+    if($Path -eq $status -and $Value -is [Collections.IDictionary]){$Value['SupervisorBatchId']=$env:RICHAUDIO_WORLD_BATCH_ID}
     $publication=@{PrivateRoot=$output;Path=$Path;Value=$Value;Depth=$Depth}
     if($Path -ne $status){$publication.CancellationPath=$cancel}
     [void](Write-CatalogAtomicJson @publication)
@@ -43,6 +44,7 @@ if(!$Worker){
         Json $status ([ordered]@{RunId=$RunId;State='starting';Completed=$false})
         function Literal([string]$Value){return "'"+$Value.Replace("'","''")+"'"}
         $command='$resolverPath='+(Literal $scriptPath)+'; & ([ScriptBlock]::Create([IO.File]::ReadAllText($resolverPath))) -CatalogScriptPath $resolverPath -Worker -RunId '+(Literal $RunId)+' -GameRoot '+(Literal $game)+' -CodeWalkerRoot '+(Literal $cw)+' -OutputRoot '+(Literal $output)+' -MaximumSeconds '+$MaximumSeconds+' -MaximumMemoryMiB '+$MaximumMemoryMiB+' -TargetCollisionHash '+(Literal $TargetCollisionHash)
+        if($SharedCatalogueOutput){$command+=' -SharedCatalogueOutput '+(Literal $SharedCatalogueOutput)}
         if($ReferenceCatalogPath){$command+=' -ReferenceCatalogPath '+(Literal $ReferenceCatalogPath)}
         if($VerifyBankStreams){$command+=' -VerifyBankStreams'}
         if($IncludeInteriorPlacementMetadata){$command+=' -IncludeInteriorPlacementMetadata'}
@@ -70,9 +72,18 @@ if(!$Worker){
 $helperPath=Join-Path $repo 'src\acoustics\startup\InstalledCatalog.psm1'
 Import-Module (New-Module -Name RichAudioInstalledCatalog -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText($helperPath)))) -Force
 $clock=[Diagnostics.Stopwatch]::StartNew();$script:lastStatus=-1000
-function Progress-Status([string]$Phase,[string]$Message){
+function Progress-Status([string]$Phase,[string]$Message,[Nullable[int]]$PlacementFilesChecked,[Nullable[int]]$PlacementFilesSelected,[Nullable[int]]$PlacementFilesFailed){
     if((Test-Path -LiteralPath $cancel) -or $clock.Elapsed.TotalSeconds -gt $MaximumSeconds){throw 'Resolver cancellation/deadline'}
-    if($clock.ElapsedMilliseconds-$script:lastStatus -ge 250){Json $status ([ordered]@{RunId=$RunId;State=$Phase;Detail=$Message;ElapsedSeconds=$clock.Elapsed.TotalSeconds;Completed=$false});$script:lastStatus=$clock.ElapsedMilliseconds}
+    if($clock.ElapsedMilliseconds-$script:lastStatus -ge 250){
+        $progress=[ordered]@{RunId=$RunId;State=$Phase;Detail=$Message;ElapsedSeconds=$clock.Elapsed.TotalSeconds;Completed=$false}
+        if($null-ne$PlacementFilesChecked){
+            $progress['PlacementFilesChecked']=$PlacementFilesChecked
+            $progress['PlacementFilesSelected']=$PlacementFilesSelected
+            $progress['PlacementFilesFailed']=$PlacementFilesFailed
+        }
+        Json $status $progress
+        $script:lastStatus=$clock.ElapsedMilliseconds
+    }
 }
 function Relative-Path([string]$Value){if(!$Value){return $null};$p=$Value.Replace('/','\');if($p.StartsWith($game+'\',[StringComparison]::OrdinalIgnoreCase)){$p=$p.Substring($game.Length+1)};return $p.Replace('\','/')}
 function Entry-Path($Entry){if(!$Entry){return $null};return Relative-Path ([string]$Entry.Path)}
@@ -253,7 +264,41 @@ try {
     $onStatus=[Action[string]]{param($message)Progress-Status 'initializing-codewalker' $message}
     $onError=[Action[string]]{param($message)$script:errorCount++;if($messages.Count -lt 256){$messages.Add($message)}}
     Progress-Status 'initializing-codewalker' 'Beginning read-only metadata/index initialization'
-    $cache.Init($onStatus,$onError)
+    $held=@{}
+    try {
+        if($SharedCatalogueOutput){
+            foreach($file in Get-ChildItem -LiteralPath $game -File -Filter '*.rpf' -Recurse){
+                if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked archive'}
+                $path=Resolve-CatalogArchivePath $game $file.FullName.Substring($game.Length+1)
+                $held[$path]=[IO.File]::OpenRead($path)
+            }
+        }
+        $cache.Init($onStatus,$onError)
+        if($SharedCatalogueOutput){
+            function Complete-Tree($tree){
+                if(!$tree.AllEntries -or $tree.LastError -or $tree.LastException){return $false}
+                $nested=@($tree.AllEntries|Where-Object {$_.Name -like '*.rpf' -and $_ -is [CodeWalker.GameFiles.RpfBinaryFileEntry]})
+                if($nested.Count -ne @($tree.Children|Where-Object {$_}).Count){return $false}
+                foreach($node in $tree.Children){
+                    if(![object]::ReferenceEquals($node.Parent,$tree) -or $node.ParentFileEntry -notin $nested -or !(Complete-Tree $node)){return $false}
+                }
+                return $true
+            }
+            $trees=@{};$duplicates=@{}
+            $seenPaths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach($tree in $cache.RpfMan.AllRpfs){
+                if($tree.Parent){continue}
+                $path=[IO.Path]::GetFullPath($tree.GetPhysicalFilePath())
+                if(!$held.ContainsKey($path)){continue}
+                if(!$seenPaths.Add($path)){$duplicates[$path]=$true}
+                elseif(Complete-Tree $tree){$trees[$path]=$tree}
+            }
+            foreach($path in $duplicates.Keys){$trees.Remove($path)}
+            $catalogue=Join-Path $repo 'tools/Build-InstalledAcousticCatalog.ps1'
+            & ([scriptblock]::Create([IO.File]::ReadAllText($catalogue))) -CatalogScriptPath $catalogue -GameRoot $game -CodeWalkerRoot $cw -OutputRoot $SharedCatalogueOutput -SharedTrees $trees -Worker -RunId ([Guid]::NewGuid().ToString('N')) -VehicleModelFilter $VehicleModelFilter | Out-Null
+            $ReferenceCatalogPath=Join-Path $SharedCatalogueOutput 'catalog.json'
+        }
+    }finally{foreach($stream in $held.Values){$stream.Dispose()}}
     if(!$cache.IsInited){throw 'CodeWalker initialization did not complete'}
     if(!$cache.DlcNameList.Count){throw 'Supplied parser did not resolve any declared DLC'}
     $highest=$cache.DlcNameList[$cache.DlcNameList.Count-1]
@@ -261,6 +306,7 @@ try {
     if($cache.SelectedDlc -ne $highest -or !$cache.EnableDlc){throw 'Highest CodeWalker setup-ordered DLC level not selected'}
     # Resolve actual installed container identities; never substitute a bank from
     # a similarly named model. Multiple exact hash matches remain ambiguous.
+    Progress-Status 'indexing-audio-entries' 'Indexing audio entries in selected archives'
     foreach($archive in $cache.AllRpfs){foreach($entry in $archive.AllEntries){
         if(!$entry.Name.EndsWith('.awc',[StringComparison]::OrdinalIgnoreCase)){continue}
         $stem=[IO.Path]::GetFileNameWithoutExtension($entry.Name).ToLowerInvariant()
@@ -272,6 +318,7 @@ try {
             $script:bankIndex[$containerHash][(Entry-Path $entry)]=[pscustomobject]@{Entry=$entry;HashInput=$hashInput}
         }
     }}
+    Progress-Status 'projecting-map-resources' 'Projecting selected YBN, YMAP and YTYP metadata'
     $resources=New-Object Collections.Generic.List[object]
     foreach($kind in @('Ybn','Ymap','Ytyp')){
         $dictionary=$cache.($kind+'Dict')
@@ -281,6 +328,7 @@ try {
         }
     }
     if($resources.Count -gt 500000 -or $cache.VehiclesInitDict.Count -gt 20000){throw 'Resolved resource/model bound exceeded'}
+    Progress-Status 'resolving-vehicle-models' 'Resolving vehicle metadata'
     $vehicles=New-Object Collections.Generic.List[object]
     foreach($pair in $cache.VehiclesInitDict.GetEnumerator()){
         $vehicle=$pair.Value;$model=[string]$vehicle.modelName;$alias=[string]$vehicle.audioNameHash
@@ -317,6 +365,7 @@ try {
     $target=[Convert]::ToUInt32(($TargetCollisionHash -replace '^0x',''),16)
     $interiorByHash=@{};$mapByHash=@{};$boundsByHash=@{};$projectionGaps=0
     function Add-HashRow($Dictionary,[uint32]$HashValue,$Row){$hashKey=('0x{0:x8}' -f $HashValue);if(!$Dictionary.ContainsKey($hashKey)){$Dictionary[$hashKey]=New-Object Collections.Generic.List[object]};$Dictionary[$hashKey].Add($Row)}
+    Progress-Status 'projecting-placement-index' 'Indexing selected manifest and cache placements'
     foreach($manifest in $cache.AllManifests){
         if(!$manifest.PSObject.Properties['Interiors'] -or !$manifest.PSObject.Properties['MapDataGroups']){$projectionGaps++;continue}
         $manifestEntry=if($manifest.PSObject.Properties['FileEntry']){$manifest.FileEntry}else{$manifest.RpfFileEntry}
@@ -358,12 +407,15 @@ try {
             catch {$placementErrors.Add([ordered]@{Source=$entryName;Stage='archetype';Reason=$_.Exception.Message})}
             if($mloArchetypes.Count-gt16384){throw 'MLO archetype aggregate bound'}
         }}
+        $mapsChecked=0;$mapsFailed=0;$mapsSelected=$cache.YmapDict.Count
         foreach($pair in $cache.YmapDict.GetEnumerator()){
-            $entry=$pair.Value;$entryName=Entry-Path $entry;Progress-Status 'projecting-selected-mlo-instances' $entryName
+            $entry=$pair.Value;$entryName=Entry-Path $entry
+            Progress-Status 'projecting-selected-mlo-instances' $entryName $mapsChecked $mapsSelected $mapsFailed
             try {$data=$entry.File.ExtractFile($entry);if(!$data-or$data.Length-gt64MB){throw 'YMAP metadata byte bound'};$sourceHash=Get-CatalogByteHash $data;$map=New-Object CodeWalker.GameFiles.YmapFile;$map.Load($data,$entry);$map.InitYmapEntityArchetypes($cache);$mapsVisited++
                 $ymapBindings.Add([ordered]@{Path=$entryName;SHA256=$sourceHash;Bytes=$data.Length;MloInstances=if($null-eq$map.MloEntities){0}else{@($map.MloEntities).Count}})
                 foreach($entity in $map.MloEntities){$matrix=[SharpDX.Matrix]::Transformation([SharpDX.Vector3]::Zero,[SharpDX.Quaternion]::Identity,$entity.Scale,[SharpDX.Vector3]::Zero,$entity.Orientation,$entity.Position);$mloInstances.Add((Get-MloInstanceProjection01 -Entity $entity -Matrix @($matrix.ToArray()|ForEach-Object{[double]$_}) -SourcePath $entryName -SourceSHA256 $sourceHash));if($mloInstances.Count-gt65536){throw 'MLO instance aggregate bound'}}
-            }catch{$placementErrors.Add([ordered]@{Source=$entryName;Stage='instance';Reason=$_.Exception.Message})}
+            }catch{$mapsFailed++;$placementErrors.Add([ordered]@{Source=$entryName;Stage='instance';Reason=$_.Exception.Message})}
+            $mapsChecked++
             if($mapsVisited%64-eq0){[GC]::Collect()}
         }
         $result.InteriorPlacementMetadata01=[ordered]@{Schema=1;Kind='RichAudioInstalledMloPlacementMetadata01';Archetypes=$mloArchetypes.ToArray();Instances=$mloInstances.ToArray();YmapSourceBindings=$ymapBindings.ToArray();YtypSourceBindings=@($ytypHashes.GetEnumerator()|ForEach-Object{[ordered]@{Path=$_.Key;SHA256=$_.Value}});YmapFilesVisited=$mapsVisited;YmapFilesSelected=$cache.YmapDict.Count;Failures=$placementErrors.ToArray();Complete=($placementErrors.Count-eq0-and$mapsVisited-eq$cache.YmapDict.Count);RuntimeActivationObserved=$false;PortalsAreDeclaredMetadataNotOpenings=$true}
@@ -389,6 +441,7 @@ try {
     $result.AudioBankTables=@($script:bankTables.Values|Sort-Object Path)
     $result.AudioBankVerificationRequested=[bool]$VerifyBankStreams
     $catalogPath=Join-Path $output 'resolved-catalog.json';Json $catalogPath $result 15
+    Progress-Status 'finalizing-resolved-metadata' 'Writing projected metadata and provenance'
     $slimVehicles=@($vehicles|ForEach-Object{$v=$_;$sounds=[ordered]@{};foreach($sound in $v.Sounds.GetEnumerator()){$sounds[$sound.Key]=if($sound.Value){[ordered]@{Hash=$sound.Value.Hash;ChannelLinks=$sound.Value.ChannelLinks}}else{$null}};[ordered]@{Model=$v.Model;VehicleAudioRecord=if($v.VehicleAudioRecord){@{Present=$true}}else{$null};GranularRecord=if($v.GranularRecord){@{Present=$true}}else{$null};Sounds=$sounds}})
     Json (Join-Path $output 'resolved-binding01.json') ([ordered]@{Schema=1;Stage=$result.Stage;InputBinding=$binding;ReferenceCoverage=$referenceCoverage;SourceArchiveRefreshId=$SourceArchiveRefreshId;Vehicles=$slimVehicles}) 12
     $summary=[ordered]@{Schema=1;State='codewalker-resolved-model';GameVersion=$binding.GameVersion;GameExecutableSHA256=$binding.GameExecutableSHA256;CodeWalkerCoreSHA256=$binding.CodeWalkerCoreSHA256;ResolvedCatalogSHA256=Hash $catalogPath;SelectedDlc=$cache.SelectedDlc;Gen9SelectorAvailable=$gen9;ModsFolderResolutionEnabled=[bool]$mods;VehicleModels=$vehicles.Count;ModelsWithVehicleAudioRecord=@($vehicles|Where-Object VehicleAudioRecord).Count;ModelsWithGranularRecord=@($vehicles|Where-Object GranularRecord).Count;YbnEntries=$cache.YbnDict.Count;YmapEntries=$cache.YmapDict.Count;YtypEntries=$cache.YtypDict.Count;ActiveMapArchives=$active.Count;PatchedPaths=$patches.Count;ReferenceDeclaredModels=if($referenceCoverage){$referenceCoverage.DeclaredModels}else{$null};ReferenceMissingFromResolvedModels=if($referenceCoverage){$referenceCoverage.DeclaredMissingFromResolved.Count}else{$null};ParserErrorCount=$script:errorCount;ElapsedSeconds=[Math]::Round($clock.Elapsed.TotalSeconds,3);RuntimeMountStateObserved=$false;AcousticWorldImported=$false;RuntimeReplacementImplemented=$false;GameWrites=$false;PcmDecoded=$false;EndpointOpened=$false}

@@ -6,6 +6,11 @@ import {resourcePoint,convertCollision,encodeChunk,sha256} from './collision-mes
 export const nativeSupportBoundsRevision01='native-indexed-surface-points-v1';
 const hex=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const bounds=b=>b&&['min','max'].every(k=>Array.isArray(b[k])&&b[k].length===3&&b[k].every(Number.isFinite))&&b.min.every((v,i)=>v<=b.max[i]);
+export function nativeSupportFromBounds01(nativeSourceSHA256,normalizedSHA256,chunks,nativeIndexedBounds,nativeTriangles,boxPolygons){
+ const nativeSurfacePoints=3*nativeTriangles+4*boxPolygons;
+ if(!hex(normalizedSHA256)||!hex(nativeSourceSHA256)||(nativeSurfacePoints? !bounds(nativeIndexedBounds):nativeIndexedBounds!==null))throw Error('native source bounds inputs');
+ return {revision:nativeSupportBoundsRevision01,nativeSourceSHA256,normalizedSHA256,nativeIndexedBounds,nativeSurfacePoints,nativeTriangles,boxPolygons,chunkSHA256:chunks.map(c=>c.sha256),semantics:'native-Triangle-vertices-and-four-indexed-Box-points; reconstructed-Box-corners-retained-separately',coordinatesClamped:false,boundsToleranceChanged:false};
+}
 export function collectNativeSupportBounds01(raw,chunks,normalizedSHA256){
  if(!hex(normalizedSHA256)||!hex(raw?.source?.sha256)||!Array.isArray(raw.nodes)||!Array.isArray(chunks))throw Error('native source bounds inputs');
  const nodes=new Map(),minimum=[Infinity,Infinity,Infinity],maximum=[-Infinity,-Infinity,-Infinity];let points=0,triangles=0,boxes=0;
@@ -14,7 +19,7 @@ export function collectNativeSupportBounds01(raw,chunks,normalizedSHA256){
    for(const index of polygon.indices){if(!Number.isSafeInteger(index)||!node.vertices?.[index])throw Error('native surface vertex');const point=resourcePoint(node.vertices[index],node.center??[0,0,0],chain);for(let i=0;i<3;i++){minimum[i]=Math.min(minimum[i],point[i]);maximum[i]=Math.max(maximum[i],point[i]);}points++;}
   }
  }
- return {revision:nativeSupportBoundsRevision01,nativeSourceSHA256:raw.source.sha256,normalizedSHA256,nativeIndexedBounds:points?{min:minimum,max:maximum}:null,nativeSurfacePoints:points,nativeTriangles:triangles,boxPolygons:boxes,chunkSHA256:chunks.map(c=>c.sha256),semantics:'native-Triangle-vertices-and-four-indexed-Box-points; reconstructed-Box-corners-retained-separately',coordinatesClamped:false,boundsToleranceChanged:false};
+ return nativeSupportFromBounds01(raw.source.sha256,normalizedSHA256,chunks,points?{min:minimum,max:maximum}:null,triangles,boxes);
 }
 export function validNativeSupportBounds01(value,index){
  return value?.revision===nativeSupportBoundsRevision01&&value.nativeSourceSHA256===index.source?.sha256&&hex(value.normalizedSHA256)&&value.coordinatesClamped===false&&value.boundsToleranceChanged===false&&Number.isSafeInteger(value.nativeSurfacePoints)&&value.nativeSurfacePoints===3*index.counts.nativeTriangles+4*index.counts.boxPolygons&&value.nativeTriangles===index.counts.nativeTriangles&&value.boxPolygons===index.counts.boxPolygons&&(value.nativeSurfacePoints===0?value.nativeIndexedBounds===null:bounds(value.nativeIndexedBounds))&&Array.isArray(value.chunkSHA256)&&value.chunkSHA256.length===index.chunks.length&&value.chunkSHA256.every((hash,i)=>hash===index.chunks[i].sha256);

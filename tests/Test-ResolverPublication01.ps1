@@ -12,9 +12,29 @@ $errors=$null;$tokens=$null;$ast=[Management.Automation.Language.Parser]::ParseF
 $function=$ast.Find({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq'Json'},$true)
 if(!$function){throw 'Actual resolver Json function absent'}
 . ([ScriptBlock]::Create($function.Extent.Text))
-$output=Join-Path $Root $(if($Control-ne'long'){$Control}elseif($Before){'old'}else{'current'});if($Control-eq'long'){while($output.Length-lt206){$n=[Math]::Min(24,206-$output.Length-1);if($n-lt1){throw 'Cannot construct exact authored path layout'};$output=Join-Path $output ('p'*$n)}}
+function Complete-ResolverFixturePath([string]$Directory){
+ $remaining=206-$Directory.Length
+ if($remaining-lt0-or$remaining-eq1){throw 'Cannot construct exact authored path layout'}
+ while($remaining-gt0){
+  $length=[Math]::Min(24,$remaining-1)
+  # Every component needs a separator and at least one character.
+  if($remaining-$length-1-eq1){$length--}
+  $Directory=Join-Path $Directory ('p'*$length)
+  $remaining=206-$Directory.Length
+ }
+ $Directory
+}
+$output=Join-Path $Root $(if($Control-ne'long'){$Control}elseif($Before){'old'}else{'current'})
+if($Control-eq'long'){
+ # A 26-character deficit used to leave an impossible one-character tail.
+ $drive=[IO.Path]::GetPathRoot($Root)
+ $example=$drive+('x'*(180-$drive.Length))
+ if((Complete-ResolverFixturePath $example).Length-ne206){throw 'Authored path tail regression'}
+ $output=Complete-ResolverFixturePath $output
+}
 [IO.Directory]::CreateDirectory($output)|Out-Null
 $path=Join-Path $output 'resolved-catalog.json'
+if($Control-eq'long'-and($output.Length-ne206-or$path.Length-ne228)){throw 'Long-path control dimensions changed'}
 $status=Join-Path $output 'status.json';$cancel=Join-Path $output 'cancel.request'
 if(!$Before){$lifecycle=Join-Path $Repo 'src/acoustics/startup/CatalogLifecycle.psm1';Import-Module (New-Module -Name ResolverPublicationActual -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText($lifecycle)))) -Force}
 $original='{"Schema":1,"Fingerprint":"authored","Value":"original"}'

@@ -11,9 +11,27 @@ param([Parameter(Mandatory=$true)][string]$GameRoot,
       [string]$ObservationNotBeforeUtc='',
       [switch]$ImportQualifiedGeometry,
       [switch]$RequireCachedGeometry,
+      [ValidateSet(0,2,3,4)][int]$OfflineArchiveWorkers=0,
+      [ValidateSet(128,256)][int]$OfflineArchiveBatchSize=256,
+      [switch]$ShareArchiveScan,
+      [switch]$OwnedNativeMapBuild,
       [string]$RetainedReadinessPosePath='',
       [switch]$ForceRefresh)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
+if($OwnedNativeMapBuild){
+    if(!$ShareArchiveScan -or $OfflineArchiveWorkers -ne 4 -or $OfflineArchiveBatchSize -ne 256 -or
+       !$ImportQualifiedGeometry -or $RequireCachedGeometry -or $RetainedReadinessPosePath -or
+       $env:RICHAUDIO_WORLD_BATCH_ID -cnotmatch '^[a-f0-9]{32}$' -or $env:RICHAUDIO_COLLISION_CONVERTER_POOL -cne '4'){
+        throw 'Owned native map preparation settings differ'
+    }
+    $processInfo=Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+    $gameProcesses=@(Get-Process -Name GTA5_Enhanced -ErrorAction SilentlyContinue)
+    $unsafe=@(Get-Process -Name GTA5_Enhanced_BE,RAGEPluginHook,RichAudio.Acoustics.Host -ErrorAction SilentlyContinue)
+    if($unsafe.Count -or $gameProcesses.Count -ne 1 -or $gameProcesses[0].Id -ne $processInfo.ParentProcessId -or
+       $gameProcesses[0].Path -ine [IO.Path]::GetFullPath((Join-Path $GameRoot 'GTA5_Enhanced.exe'))){
+        throw 'Owned native map preparation requires the exact game parent'
+    }
+}elseif(($OfflineArchiveWorkers -or $ShareArchiveScan) -and (Get-Process -Name GTA5_Enhanced,GTA5_Enhanced_BE,RAGEPluginHook -ErrorAction SilentlyContinue)){throw 'Offline preparation requires GTA to be closed'}
 if($PSVersionTable.PSEdition -ne 'Core'){throw 'Run with installed PowerShell 7 (pwsh)'}
 $repo=Split-Path $PSScriptRoot -Parent
 $lifecycle=Join-Path $repo 'src\acoustics\startup\CatalogLifecycle.psm1'
@@ -48,7 +66,14 @@ function Input-Binding {
     $archives=@($installedFiles|Where-Object Extension -EQ '.rpf')
     if($archives.Count -gt 2048){throw 'Installed archive identity count bound exceeded'}
     $archiveIdentity=@($archives|ForEach-Object{if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked archive identity unsupported'};[ordered]@{Path=$_.FullName.Substring($game.Length+1).Replace('\','/');Bytes=$_.Length;WriteUtc=$_.LastWriteTimeUtc.ToString('o')}})
-    $looseIdentity=@($installedFiles|Where-Object{$_.Extension -in @('.ymap','.ytyp','.ybn','.meta','.xml','.ini','.json','.dll','.asi')}|ForEach-Object{if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked loose resource identity unsupported'};[ordered]@{Path=$_.FullName.Substring($game.Length+1).Replace('\','/');Bytes=$_.Length;WriteUtc=$_.LastWriteTimeUtc.ToString('o')}})
+    $looseIdentity=@($installedFiles|Where-Object{$_.Extension -in @('.ymap','.ytyp','.ybn','.meta','.xml','.ini','.json','.dll','.asi')}|ForEach-Object{
+        if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked loose resource identity unsupported'}
+        $relative=$_.FullName.Substring($game.Length+1).Replace('\','/')
+        # The on-demand viewer can publish these files while preparation is running.
+        if($relative -notmatch '\Ascripts/RichAudio/payload/\.local/soundmap/(?:service\.json|browser/[a-f0-9]{32}/.+\.json)\z'){
+            [ordered]@{Path=$relative;Bytes=$_.Length;WriteUtc=$_.LastWriteTimeUtc.ToString('o')}
+        }
+    })
     $loaders=@(Get-ChildItem -LiteralPath $game -File|Where-Object{$_.Extension -in @('.asi','.ini') -or $_.Name -in @('dinput8.dll','dsound.dll','xinput1_4.dll','RAGEPluginHook.exe')}|Sort-Object Name|ForEach-Object{if($_.Attributes-band[IO.FileAttributes]::ReparsePoint){throw 'Linked root loader identity refused'};[ordered]@{Name=$_.Name;SHA256=Get-PreparationHash $_.FullName}})
     $sourceFiles=@($PSCommandPath,$lifecycle,$integration,$catalogTool,$resolverTool)
     if([IO.File]::Exists($geometryTool)){$sourceFiles+=$geometryTool}
@@ -56,7 +81,7 @@ function Input-Binding {
     $sources=@($sourceFiles|Sort-Object -Unique|ForEach-Object{[ordered]@{Path=$_.Substring($repo.Length+1).Replace('\','/');SHA256=Get-PreparationHash $_}})
     return [ordered]@{GameVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion;GameExecutableSHA256=Get-PreparationHash $exe;CodeWalkerCoreSHA256=Get-PreparationHash $core;PowerShellSHA256=Get-PreparationHash $executable;Archives=$archiveIdentity;LooseResourceMetadata=$looseIdentity;RootLoaderBindings=$loaders;Sources=$sources;ModsDirectoryPresent=(Test-Path -LiteralPath (Join-Path $game 'mods') -PathType Container);PluginDirectoryPresent=(Test-Path -LiteralPath (Join-Path $game 'Plugins') -PathType Container);ArchiveContentHashesComplete=$false;CustomRuntimeMountsObserved=$false;GeometryPlanOnly=(!$ImportQualifiedGeometry);MaximumGeometryResources=$MaximumGeometryResources;VehicleModelFilter=$VehicleModelFilter}
 }
-function Stage([string]$Name,[string]$Tool,[string]$Arguments,[string[]]$Artifacts,[string]$DependencyFingerprint='') {
+function Stage([string]$Name,[string]$Tool,[string]$Arguments,[string[]]$Artifacts,[string]$DependencyFingerprint='',[switch]$SharedCatalogue) {
     if([IO.File]::Exists($cancel)){throw 'Preparation cancelled'}
     $stageOutput=Join-Path $output $Name
     [void](Assert-CatalogPrivatePath $output (Join-Path $stageOutput 'placeholder'))
@@ -83,7 +108,22 @@ function Stage([string]$Name,[string]$Tool,[string]$Arguments,[string[]]$Artifac
     if(![IO.File]::Exists($Tool)){$stageResults.Add([pscustomobject]@{Stage=$Name;State='unavailable';Completed=$false});throw 'Preparation stage driver is unavailable'}
     Publish (Join-Path $output 'status.json') ([ordered]@{RunId=$runId;State='running';Stage=$Name;ElapsedSeconds=$watch.Elapsed.TotalSeconds;ReadyForGameLaunch=$false})
     $command='& '+(ConvertTo-PreparationLiteral $Tool)+' -GameRoot '+(ConvertTo-PreparationLiteral $game)+' -CodeWalkerRoot '+(ConvertTo-PreparationLiteral $cw)+' -OutputRoot '+(ConvertTo-PreparationLiteral $stageOutput)+' -MaximumSeconds '+$budget+' '+$Arguments
-    $process=Invoke-PreparationProcess -Executable $executable -CommandText $command -PrivateRoot $output -StageOutput $stageOutput -CancellationPath $cancel -MaximumSeconds $budget -MaximumMemoryMiB $MaximumMemoryMiB
+    $processLimit=if($Name -eq 'geometry' -and $OfflineArchiveWorkers){16}else{8}
+    $process=Invoke-PreparationProcess -Executable $executable -CommandText $command -PrivateRoot $output -StageOutput $stageOutput -CancellationPath $cancel -MaximumSeconds $budget -MaximumMemoryMiB $MaximumMemoryMiB -MaximumOwnedProcesses $processLimit
+    if($SharedCatalogue -and $process.Completed){
+        $catalogueRows=@(foreach($catalogueArtifact in 'catalog.json','summary.json','current-input-binding.json'){
+            $p=Assert-CatalogPrivatePath $output (Join-Path $output ('catalog\'+$catalogueArtifact))
+            if(![IO.File]::Exists($p)){throw 'Shared worker omitted catalogue artifact'}
+            [ordered]@{RelativePath='catalog/'+$catalogueArtifact;SHA256=Get-PreparationHash $p;Bytes=(Get-Item -LiteralPath $p).Length}
+        })
+        $catFingerprint=Get-PreparationFingerprint ([ordered]@{Workflow=$fingerprint;Stage='catalog';Dependency=$refreshHash})
+        $catReceipt=Join-Path $output ('receipts\catalog-'+$catFingerprint+'.json')
+        Publish $catReceipt ([ordered]@{Schema=1;Fingerprint=$catFingerprint;WorkflowFingerprint=$fingerprint;DependencyFingerprint=$refreshHash;Stage='catalog';Completed=$true;GeneratedUtc=[DateTime]::UtcNow.ToString('o');Process=$process;SharedWorker=$true;Artifacts=$catalogueRows})
+        $stageResults.Add([pscustomobject]@{Stage='catalog';State='complete';Completed=$true;Receipt=$catReceipt})
+        $DependencyFingerprint=Get-PreparationFingerprint @{Catalog=$catalogueRows[0].SHA256;SourceRefresh=$refreshHash}
+        $stageFingerprint=Get-PreparationFingerprint ([ordered]@{Workflow=$fingerprint;Stage=$Name;Dependency=$DependencyFingerprint})
+        $receiptPath=Join-Path $output ('receipts\'+$Name+'-'+$stageFingerprint+'.json')
+    }
     $artifactRows=@()
     if($process.Completed){foreach($relative in $Artifacts){$path=Assert-CatalogPrivatePath $output (Join-Path $stageOutput $relative);if(![IO.File]::Exists($path)){throw 'Completed stage omitted a required artifact'};$artifactRows+=[ordered]@{RelativePath=$path.Substring($output.Length+1).Replace('\','/');SHA256=Get-PreparationHash $path;Bytes=(Get-Item -LiteralPath $path).Length}}}
     $receipt=[ordered]@{Schema=1;Fingerprint=$stageFingerprint;WorkflowFingerprint=$fingerprint;DependencyFingerprint=$DependencyFingerprint;Stage=$Name;Completed=[bool]$process.Completed;GeneratedUtc=[DateTime]::UtcNow.ToString('o');Process=$process;Artifacts=$artifactRows}
@@ -131,15 +171,24 @@ try {
         if($refresh.Schema-ne1-or$refresh.Kind-ne'RichAudioCatalogSourceChange01'-or$refresh.RefreshId-notmatch'^[a-f0-9]{32}$'-or$refresh.GameExecutableSHA256-cne$binding.GameExecutableSHA256){throw 'Invalid source refresh marker'}
         $refreshHash=Get-PreparationHash $refreshPath
     }
-    Stage 'catalog' $catalogTool ('-VehicleModelFilter '+(ConvertTo-PreparationLiteral $VehicleModelFilter)) @('catalog.json','summary.json','current-input-binding.json') $refreshHash
     $catalogPath=Join-Path $output 'catalog\catalog.json'
-    $catalogHash=Get-PreparationHash $catalogPath
-    $resolverArguments='-VehicleModelFilter '+(ConvertTo-PreparationLiteral $VehicleModelFilter)+' -ReferenceCatalogPath '+(ConvertTo-PreparationLiteral $catalogPath)+' -VerifyBankStreams -IncludeInteriorPlacementMetadata -MaximumMemoryMiB '+$MaximumMemoryMiB
+    $resolverArguments='-VehicleModelFilter '+(ConvertTo-PreparationLiteral $VehicleModelFilter)+' -VerifyBankStreams -IncludeInteriorPlacementMetadata -MaximumMemoryMiB '+$MaximumMemoryMiB
     if($refresh){$resolverArguments+=' -SourceArchiveRefreshId '+(ConvertTo-PreparationLiteral $refresh.RefreshId)}
-    Stage 'resolved' $resolverTool $resolverArguments @('resolved-catalog.json','resolved-binding01.json','summary.json') (Get-PreparationFingerprint @{Catalog=$catalogHash;SourceRefresh=$refreshHash})
+    $shared=$ShareArchiveScan -and !$binding.ModsDirectoryPresent -and !$ForceRefresh -and !$refresh -and !(Test-Path -LiteralPath (Join-Path $output 'catalog')) -and !(Test-Path -LiteralPath (Join-Path $output 'resolved'))
+    if($shared){
+        $resolverArguments+=' -SharedCatalogueOutput '+(ConvertTo-PreparationLiteral (Join-Path $output 'catalog'))
+        Stage 'resolved' $resolverTool $resolverArguments @('resolved-catalog.json','resolved-binding01.json','summary.json') '' -SharedCatalogue
+        $catalogHash=Get-PreparationHash $catalogPath
+    }else{
+        Stage 'catalog' $catalogTool ('-VehicleModelFilter '+(ConvertTo-PreparationLiteral $VehicleModelFilter)) @('catalog.json','summary.json','current-input-binding.json') $refreshHash
+        $catalogHash=Get-PreparationHash $catalogPath
+        $resolverArguments+=' -ReferenceCatalogPath '+(ConvertTo-PreparationLiteral $catalogPath)
+        Stage 'resolved' $resolverTool $resolverArguments @('resolved-catalog.json','resolved-binding01.json','summary.json') (Get-PreparationFingerprint @{Catalog=$catalogHash;SourceRefresh=$refreshHash})
+    }
     $resolvedPath=Join-Path $output 'resolved\resolved-catalog.json';$resolvedHash=Get-PreparationHash $resolvedPath
     $geometryArguments='-ResolvedCatalogPath '+(ConvertTo-PreparationLiteral $resolvedPath)+' -ResolvedCatalogSHA256 '+(ConvertTo-PreparationLiteral $resolvedHash)+' -MaximumResources '+$MaximumGeometryResources+' -MaximumMemoryMiB '+$MaximumMemoryMiB+' -ParentInvocationId '+(ConvertTo-PreparationLiteral $runId)+' -ObservationNotBeforeUtc '+(ConvertTo-PreparationLiteral $workflowStartedUtc)
     if($RequireCachedGeometry){$geometryArguments+=' -RequireCachedGeometry'}
+    if($OfflineArchiveWorkers){$geometryArguments+=' -OfflineArchiveWorkers '+$OfflineArchiveWorkers+' -OfflineArchiveBatchSize '+$OfflineArchiveBatchSize}
     if($RetainedReadinessPosePath){$geometryArguments+=' -RetainedReadinessPosePath '+(ConvertTo-PreparationLiteral $RetainedReadinessPosePath)}
     if(!$ImportQualifiedGeometry){$geometryArguments+=' -PlanOnly'}
     Stage 'geometry' $geometryTool $geometryArguments @('summary.json','manifest.json') $resolvedHash

@@ -30,7 +30,27 @@ test('atomic interrupted writes remain pending and never appear as loaded cache'
 test('immutable records reject overwrites without modifying original data',()=>{const s=store(),t=tile(),p=s.put(t),bytes=fs.readFileSync(path.join(s.directory,p.key+'.ratile'));assert.throws(()=>s.put(t),/exists/);assert.deepEqual(fs.readFileSync(path.join(s.directory,p.key+'.ratile')),bytes);});
 test('file and byte quotas include pending/corrupt entries',()=>{const s=store({maxFiles:1});s.put(tile());const t=clone(tile());t.id='tile-b';assert.throws(()=>s.put(t),/budget/);const small=store({maxBytes:1024});assert.throws(()=>small.put(tile()),/budget/);});
 test('LRU memory residency is bounded independently from on-disk tiles',()=>{const s=store({resident:1});for(const name of ['tile-a','tile-b','tile-c']){const t=buildPersistentTile(tileInput(name)).tile,p=s.put(t);assert.equal(s.get(p.key,world()).status,'loaded');assert.equal(s.resident.size,1);}assert.equal(s.inventory().files,3);});
-test('symlink/junction and public paths are rejected without following their targets',()=>{assert.throws(()=>new BoundedTileStore(root,path.join(root,'public')));const d=fs.mkdtempSync(path.join(root,'.local','own-')),link=path.join(root,'.local','link');fs.symlinkSync(d,link,process.platform==='win32'?'junction':'dir');assert.throws(()=>new BoundedTileStore(root,link));fs.unlinkSync(link);const s=store();fs.symlinkSync(path.join(d,'missing'),path.join(s.directory,'0'.repeat(64)+'.ratile'));assert.equal(s.get('0'.repeat(64),world()).status,'rejected');fs.unlinkSync(path.join(s.directory,'0'.repeat(64)+'.ratile'));});
+test('symlink/junction and public paths are rejected without following their targets',()=>{
+ assert.throws(()=>new BoundedTileStore(root,path.join(root,'public')),/private \.local path required/);
+ const directory=fs.mkdtempSync(path.join(root,'.local','own-'));
+ const linkedDirectory=path.join(root,'.local','link');
+ const windows=process.platform==='win32';
+ fs.symlinkSync(directory,linkedDirectory,windows?'junction':'dir');
+ try{assert.throws(()=>new BoundedTileStore(root,linkedDirectory),/linked storage path rejected/);}
+ finally{fs.unlinkSync(linkedDirectory);}
+
+ const cache=store(),key='0'.repeat(64);
+ const danglingEntry=path.join(cache.directory,key+'.ratile');
+ // Windows junctions exercise the same link guard without file-symlink privileges.
+ fs.symlinkSync(path.join(directory,'missing'),danglingEntry,windows?'junction':'file');
+ try{
+  assert.equal(fs.lstatSync(danglingEntry).isSymbolicLink(),true);
+  assert.equal(fs.existsSync(danglingEntry),false,'the link target must be absent');
+  const result=cache.get(key,world());
+  assert.equal(result.status,'rejected');
+  assert.match(result.reason,/linked storage path rejected/);
+ }finally{fs.unlinkSync(danglingEntry);}
+});
 test('immutable historical views cannot be silently promoted',()=>{const r=loadedView(tile(),world());assert.throws(()=>r.current=true);assert.throws(()=>r.tile.patches[0].basis='authoritative');});
 test('cached support cannot widen the original fit rule, collapse to a point or self-cross',()=>{for(const mutate of [p=>p.planeTolerance=.1,p=>p.footprint=p.footprint.map(()=>[...p.center]),p=>p.footprint=[p.footprint[0],p.footprint[2],p.footprint[1],p.footprint[3]]]){const t=clone(tile());mutate(t.patches[0]);assert.throws(()=>decodeTile(raw(JSON.stringify(t))));}});
 test('wider-area connectivity contract refuses to invent a city from sparse patches',()=>{const c={version:1,worldKey:digest(world()),nodes:[],links:[],coverage:'unknown'};assert.equal(connectivityContract(c).links.length,0);c.nodes.push({id:'road-node'});assert.throws(()=>connectivityContract(c));});

@@ -11,7 +11,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9_]{0,64}$')][string]$VehicleModelFilter='',
     [string]$CatalogScriptPath='',
     [string]$RunId='',
-    [switch]$Worker
+    $SharedTrees, [switch]$Worker
 )
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -30,7 +30,14 @@ Import-Module (New-Module -Name RichAudioCatalogLifecycle -ScriptBlock ([ScriptB
 $cancel=Join-Path $output 'cancel.request'
 $statusFile=Join-Path $output 'status.json'
 function Write-Json([string]$Path,$Value,[int]$Depth=14){
-    if($Path -eq $statusFile -and $Value -is [Collections.IDictionary]){$Value['RunId']=$RunId}
+    if($Path -eq $statusFile -and $Value -is [Collections.IDictionary]){
+        $Value['RunId']=$RunId
+        $Value['SupervisorBatchId']=$env:RICHAUDIO_WORLD_BATCH_ID
+        if($Worker){
+            $Value['PlannedArchives']=$script:plannedArchives
+            $Value['ElapsedSeconds']=$clock.Elapsed.TotalSeconds
+        }
+    }
     $publication=@{PrivateRoot=$output;Path=$Path;Value=$Value;Depth=$Depth}
     if($Path -ne $statusFile){$publication.CancellationPath=$cancel}
     [void](Write-CatalogAtomicJson @publication)
@@ -56,11 +63,10 @@ if(!$Worker){
         while(!$process.HasExited){
             if(Test-Path -LiteralPath $cancel){$stopped='cancelled';break}
             if($watch.Elapsed.TotalSeconds -gt $MaximumSeconds){$stopped='deadline';break}
-            if(Test-Path -LiteralPath $statusFile){
-                try{$state=Get-Content -LiteralPath $statusFile -Raw|ConvertFrom-Json
-                    if(Test-CatalogArchiveDeadline -Status $state -RunId $RunId -MaximumArchiveSeconds $MaximumArchiveSeconds){$stopped='archive-deadline';break}
-                }catch{}
-            }
+            try{
+                $state=Read-CatalogStatusSnapshot -PrivateRoot $output -Path $statusFile
+                if(Test-CatalogArchiveDeadline -Status $state -RunId $RunId -MaximumArchiveSeconds $MaximumArchiveSeconds){$stopped='archive-deadline';break}
+            }catch{}
             Start-Sleep -Milliseconds 200;$process.Refresh()
         }
     } finally {
@@ -78,8 +84,9 @@ if(!$Worker){
 $helperPath=Join-Path $repo 'src\acoustics\startup\InstalledCatalog.psm1'
 Import-Module (New-Module -Name RichAudioInstalledCatalog -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText($helperPath)))) -Force
 $clock=[Diagnostics.Stopwatch]::StartNew()
+$cancelIO=Get-CatalogIOPath $cancel
 function Check-Cancel {
-    if((Test-Path -LiteralPath $cancel) -or $clock.Elapsed.TotalSeconds -gt $MaximumSeconds){throw 'Cancelled or catalogue deadline exceeded'}
+    if([IO.File]::Exists($cancelIO) -or [IO.Directory]::Exists($cancelIO) -or $clock.Elapsed.TotalSeconds -gt $MaximumSeconds){throw 'Cancelled or catalogue deadline exceeded'}
 }
 function File-Hash([string]$Path){
     $stream=[IO.File]::OpenRead($Path);$sha=[Security.Cryptography.SHA256]::Create()
@@ -91,16 +98,19 @@ foreach($path in @($core,$exe)){if(!(Test-Path -LiteralPath $path -PathType Leaf
 $codeHash=File-Hash $core
 $binding=[ordered]@{GameExecutable='GTA5_Enhanced.exe';GameVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion;GameExecutableSHA256=File-Hash $exe;CodeWalkerCoreSHA256=$codeHash;ScriptSHA256=File-Hash $scriptPath;HelperSHA256=File-Hash (Join-Path $repo 'src\acoustics\startup\InstalledCatalog.psm1');LifecycleSHA256=File-Hash $lifecyclePath}
 Write-Json (Join-Path $output 'current-input-binding.json') $binding
+if(!$SharedTrees){
 foreach($dll in @('SharpDX.dll','SharpDX.Mathematics.dll','CodeWalker.Core.dll')){[Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $cw $dll)))|Out-Null}
 $initHelper=Join-Path $repo 'src\acoustics\startup\CodeWalkerInitialization01.psm1'
 Import-Module (New-Module -Name RichAudioCodeWalkerInitialization01 -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText($initHelper)))) -Force
 $initialization=Initialize-InstalledCodeWalker01 -GameRoot $game
+}
+$initHelper=Join-Path $repo 'src\acoustics\startup\CodeWalkerInitialization01.psm1'
 $binding.InitializationHelperSHA256=File-Hash $initHelper
 $cache=Join-Path $output 'archive-cache';[IO.Directory]::CreateDirectory($cache)|Out-Null
 $all=New-Object Collections.Generic.List[object]
 $issues=New-Object Collections.Generic.List[object]
 $seen=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-$script:entriesExamined=0;$script:cacheHits=0
+$script:reusedTrees=0;$script:entriesExamined=0;$script:cacheHits=0;$script:plannedArchives=$null
 
 function Read-ArchiveCatalog([string]$Relative,[string]$Layer,[int]$DeclaredOrder) {
     Check-Cancel
@@ -121,9 +131,14 @@ function Read-ArchiveCatalog([string]$Relative,[string]$Layer,[int]$DeclaredOrde
         }
     }
     $beforeHash=if($HashArchives){File-Hash $path}else{$null}
-    $rpf=New-Object CodeWalker.GameFiles.RpfFile($path,$Relative)
     $errors=New-Object Collections.Generic.List[string]
-    $rpf.ScanStructure($null,[Action[string]]{param($message)$errors.Add($message)})
+    $rpf=if($SharedTrees){$SharedTrees[$path]}
+    if($rpf -and $rpf.Path -ine $Relative){$rpf=$null}
+    if($rpf){$script:reusedTrees++}
+    else{
+        $rpf=New-Object CodeWalker.GameFiles.RpfFile($path,$Relative)
+        $rpf.ScanStructure($null,[Action[string]]{param($message)$errors.Add($message)})
+    }
     if($rpf.LastError -or $errors.Count){throw ('Archive scan failed: '+$Relative)}
     $files=New-Object Collections.Generic.List[object]
     function Collect-Entries($archive){foreach($entry in $archive.AllEntries){$files.Add([pscustomobject]@{Owner=$archive;Entry=$entry})};foreach($child in $archive.Children){Collect-Entries $child}}
@@ -132,10 +147,13 @@ function Read-ArchiveCatalog([string]$Relative,[string]$Layer,[int]$DeclaredOrde
     $script:entriesExamined=Add-CatalogEntryWork $script:entriesExamined $files.Count
     $resources=New-Object Collections.Generic.List[object];$manifests=New-Object Collections.Generic.List[object];$vehicles=New-Object Collections.Generic.List[object];$declarations=New-Object Collections.Generic.List[object]
     $xmlByPath=@{};$localIssues=New-Object Collections.Generic.List[object]
-    foreach($record in $files){
-        Check-Cancel;$entry=$record.Entry;$name=$entry.Name.ToLowerInvariant();$entryPath=$entry.Path.Replace('\','/')
-        if($name -match '\.(ybn|ymap|ytyp)$'){$resources.Add([pscustomobject]@{Name=$entry.Name;Kind=$Matches[1];Path=$entryPath;Archive=$Relative;Layer=$Layer;DeclaredDlcIndex=$DeclaredOrder;GeometryImported=$false})}
+    for($index=0;$index -lt $files.Count;$index++){
+        if(($index -band 63) -eq 0){Check-Cancel}
+        $record=$files[$index];$entry=$record.Entry;$name=$entry.Name.ToLowerInvariant()
+        if($name -match '\.(ybn|ymap|ytyp)$'){$resources.Add([pscustomobject]@{Name=$entry.Name;Kind=$Matches[1];Path=$entry.Path.Replace('\','/');Archive=$Relative;Layer=$Layer;DeclaredDlcIndex=$DeclaredOrder;GeometryImported=$false})}
         if($name -in @('content.xml','setup2.xml','dlclist.xml')){
+            Check-Cancel
+            $entryPath=$entry.Path.Replace('\','/')
             try {
                 $bytes=$record.Owner.ExtractFile($entry);$doc=Read-CatalogXml $bytes
                 $item=[pscustomobject]@{Path=$entryPath;SHA256=Get-CatalogByteHash $bytes;Bytes=$bytes.Length;Kind=$name;DlcDeclarations=@();DeviceName=$null;DeclaredSetupOrder=$null}
@@ -174,14 +192,37 @@ try {
     $dlcLists=@($all[0].Manifests|Where-Object{$_.Path -match '(?i)/common/data/dlclist\.xml$'})
     if($dlcLists.Count -ne 1){throw 'Unique update dlclist not established'}
     $orderedDlc=@($dlcLists[0].DlcDeclarations)
-    foreach($file in Get-ChildItem -LiteralPath $game -File -Filter '*.rpf'|Sort-Object Name){Read-ArchiveCatalog $file.Name 'base' -1}
     $baseDirectory=Join-Path $game 'x64'
-    if(Test-Path -LiteralPath $baseDirectory){foreach($file in Get-ChildItem -LiteralPath $baseDirectory -File -Filter '*.rpf' -Recurse|Sort-Object FullName){Read-ArchiveCatalog $file.FullName.Substring($game.Length+1) 'base' -1}}
-    foreach($file in Get-ChildItem -LiteralPath (Join-Path $game 'update') -File -Filter '*.rpf'|Sort-Object Name){Read-ArchiveCatalog $file.FullName.Substring($game.Length+1) 'update' -1}
+    # Use the same ordered enumeration for both the count and the scan.
+    # The denominator covers planned paths, including explicit missing gaps.
+    $plan=@(
+        foreach($file in Get-ChildItem -LiteralPath $game -File -Filter '*.rpf'|Sort-Object Name){
+            [pscustomobject]@{Path=$file.Name;Layer='base';Order=-1}
+        }
+        if(Test-Path -LiteralPath $baseDirectory){
+            foreach($file in Get-ChildItem -LiteralPath $baseDirectory -File -Filter '*.rpf' -Recurse|Sort-Object FullName){
+                [pscustomobject]@{Path=$file.FullName.Substring($game.Length+1);Layer='base';Order=-1}
+            }
+        }
+        foreach($file in Get-ChildItem -LiteralPath (Join-Path $game 'update') -File -Filter '*.rpf'|Sort-Object Name){
+            [pscustomobject]@{Path=$file.FullName.Substring($game.Length+1);Layer='update';Order=-1}
+        }
+    )
+    $planned=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach($path in $seen){[void]$planned.Add($path)}
+    foreach($entry in $plan){[void]$planned.Add($entry.Path)}
+    foreach($dlc in $orderedDlc){
+        if($dlc.SupportedPath){[void]$planned.Add('update\x64\dlcpacks\'+$dlc.Pack+'\dlc.rpf')}
+    }
+    $script:plannedArchives=$planned.Count
+    foreach($entry in $plan){
+        Read-ArchiveCatalog $entry.Path $entry.Layer $entry.Order
+    }
     foreach($dlc in $orderedDlc){
         if(!$dlc.SupportedPath){$issues.Add([pscustomobject]@{Kind='unsupported-dlc-route';Index=$dlc.Index;Route=$dlc.Route});continue}
         Read-ArchiveCatalog ('update\x64\dlcpacks\'+$dlc.Pack+'\dlc.rpf') 'declared-dlc' $dlc.Index
     }
+    Write-Json $statusFile ([ordered]@{State='summarizing';CompletedArchives=$all.Count;EntriesExamined=$script:entriesExamined})
     $vehicles=@($all|ForEach-Object Vehicles);$resources=@($all|ForEach-Object Resources)
     $modelSummary=@(Get-CatalogModelSummary $vehicles)
     $conflicts=@($resources|Group-Object { $_.Name.ToLowerInvariant() }|Where-Object Count -GT 1|ForEach-Object{[pscustomobject]@{Name=$_.Name;CandidateCount=$_.Count;Paths=@($_.Group|ForEach-Object Path);EffectiveSelection='unresolved-mount-precedence-and-changesets'}})
@@ -195,3 +236,5 @@ try {
     Write-Json $statusFile ([ordered]@{State='failed';Completed=$false;Resumable=$true;CompletedArchives=$all.Count;AcousticWorldImported=$false})
     throw
 }
+
+[Console]::Error.WriteLine("Reused physical scan trees: "+$script:reusedTrees)
