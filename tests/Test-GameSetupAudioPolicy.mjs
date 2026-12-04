@@ -12,7 +12,7 @@ const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const slots=['engine_accel','exhaust_accel','engine_decel','exhaust_decel','engine_idle','exhaust_idle'];
 const modelHash=0xf9300cc5;
 function fixture(t){
- const payloadRoot=fs.mkdtempSync(path.join(os.tmpdir(),'ra-policy-'));
+ const payloadRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'ra-policy-')));
  t.after(()=>fs.rmSync(payloadRoot,{recursive:true,force:true}));
  const {config}=writeOriginalGameplayPackageStreet01(payloadRoot,{fleet:true});
  const file=name=>path.join(payloadRoot,name);

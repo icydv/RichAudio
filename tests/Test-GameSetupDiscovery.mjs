@@ -7,7 +7,7 @@ import test from 'node:test';
 import {locateSetupInstallation,locateSetupParser} from '../src/acoustics/setup/locate-installation.mjs';
 
 test('setup discovers the Enhanced app through local Steam metadata and checks its selected build', t => {
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),'richaudio-discovery-'));
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'richaudio-discovery-')));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const client=path.join(root,'client'),library=path.join(root,'other-library');
   fs.mkdirSync(path.join(client,'steamapps'),{recursive:true});
@@ -19,7 +19,7 @@ test('setup discovers the Enhanced app through local Steam metadata and checks i
     fs.writeFileSync(path.join(base,'steamapps/appmanifest_3240220.acf'),
       '"AppState" { "appid" "3240220" "installdir" "Authored Enhanced" }');
     fs.writeFileSync(path.join(game,'GTA5_Enhanced.exe'),'authored build');
-    return fs.realpathSync(game);
+    return fs.realpathSync.native(game);
   }
   const query={steamRoots:[client],verifyExecutable:true,
     expectedGameSha256:createHash('sha256').update('authored build').digest('hex')};
@@ -34,7 +34,7 @@ test('setup discovers the Enhanced app through local Steam metadata and checks i
 });
 
 test('first setup locates the pinned installed parser without executing a candidate',t=>{
-  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'richaudio-parser-'));
+  const directory=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'richaudio-parser-')));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   const expectedGameTool='authored parser';
   const options={searchDirectories:[directory],expectedCoreSha256:createHash('sha256').update(expectedGameTool).digest('hex')};
