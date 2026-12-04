@@ -16,8 +16,10 @@ export const isDeeplyFrozenTileSnapshot01=tile=>validatedTiles.has(tile)&&deeply
 // it is not another cache or a source of geometry/coverage authority.
 export const maximumIndexedSurfaces=16384;
 export const maximumInstalledUnknownRegions01=256;
+export const maximumInstalledIndexedSide01=640;
 const surfaceIndicesByTile=new WeakMap();
 const unknownIndicesByTile=new WeakMap();
+const installedSegmentGeometry=new WeakMap();
 // Source-bound worker transfer only. Ordinary supplied geometry must continue
 // through createTile; these helpers preserve a worker-validated exact snapshot
 // and its already-derived conservative index across structured clone.
@@ -34,6 +36,45 @@ export function adoptSourceBoundTileTransfer01(tile,prepared){
  validatedTiles.add(tile);return tile;
 }
 function requireTile(tile){if(!validatedTiles.has(tile))throw Error('validated immutable tile snapshot required');}
+
+function sameVector(a,b){return a.length===b.length&&a.every((value,index)=>Object.is(value,b[index]));}
+function sameBounds(a,b){return sameVector(a.min,b.min)&&sameVector(a.max,b.max);}
+function sameStaticFace(a,b){
+ return Object.isFrozen(a)&&Object.isFrozen(b)&&a.motion==='static'&&b.motion==='static'&&
+  a.id===b.id&&a.center===b.center&&a.normal===b.normal&&a.u===b.u&&a.v===b.v&&
+  a.half===b.half&&a.corners===b.corners&&a.footprint===b.footprint&&a.openings===b.openings;
+}
+
+// The owned support-reference adopter retimes the old validated faces. Bind
+// only exact immutable geometry, including the uncertain part of the workset.
+export function bindInstalledSegmentRenewal(prior,next){
+ requireTile(prior);
+ requireTile(next);
+ if(prior.build!=='installed-static-collision01'||next.build!==prior.build||next.id!==prior.id||
+    next.session!==prior.session||next.interior!==prior.interior||next.version!==prior.version||
+    next.dynamicEpoch!==prior.dynamicEpoch||next.coverage!==prior.coverage||
+    next.coordinateSpace!==prior.coordinateSpace||next.timeUnit!==prior.timeUnit||
+    !sameBounds(prior.bounds,next.bounds)||!sameVector(prior.listenerAnchor,next.listenerAnchor)||
+    surfaceIndicesByTile.get(prior)!==surfaceIndicesByTile.get(next)||
+    unknownIndicesByTile.get(prior)!==unknownIndicesByTile.get(next)||
+    prior.surfaces.length!==next.surfaces.length||
+    !prior.surfaces.every((face,index)=>sameStaticFace(face,next.surfaces[index]))||
+    prior.missingRegions.length!==next.missingRegions.length||
+    !prior.missingRegions.every((region,index)=>{
+     const renewed=next.missingRegions[index];
+     return region.id===renewed.id&&region.reason===renewed.reason&&sameBounds(region.bounds,renewed.bounds);
+    }))return;
+ const binding=installedSegmentGeometry.get(prior)??{};
+ installedSegmentGeometry.set(prior,binding);
+ installedSegmentGeometry.set(next,binding);
+}
+
+export function sameFiniteSegmentGeometry(prior,next){
+ if(prior===next)return true;
+ const binding=installedSegmentGeometry.get(prior);
+ return binding!==undefined&&binding===installedSegmentGeometry.get(next)&&
+  prior.createdAt<=next.createdAt&&next.createdAt<prior.validUntil;
+}
 export function vector(v){if(!Array.isArray(v)||v.length!==3||v.some(x=>!Number.isFinite(x)||Math.abs(x)>limits.coordinate))throw Error('invalid finite metre vector');return [...v];}
 export const add=(a,b)=>a.map((x,i)=>x+b[i]);
 export const sub=(a,b)=>a.map((x,i)=>x-b[i]);
@@ -52,7 +93,7 @@ export function toSteamAudio(v){const [x,y,z]=vector(v);return [x,z,-y];}
 const finite=(n,label)=>{if(!Number.isFinite(n)||n<0)throw Error('invalid '+label);return n;};
 const identifier=s=>{if(typeof s!=='string'||!/^[A-Za-z0-9_.:-]{1,80}$/.test(s))throw Error('invalid research identifier');return s;};
 function confidence(n){if(!Number.isFinite(n)||n<0||n>1)throw Error('invalid confidence');return n;}
-function box(b){if(!b)throw Error('missing bounds');const min=vector(b.min),max=vector(b.max);if(min.some((v,i)=>max[i]<=v||max[i]-v>limits.tileSide))throw Error('invalid bounded region');return {min,max};}
+function box(b,maximumSide=limits.tileSide){if(!b)throw Error('missing bounds');const min=vector(b.min),max=vector(b.max);if(min.some((v,i)=>max[i]<=v||max[i]-v>maximumSide))throw Error('invalid bounded region');return {min,max};}
 export const inBox=(p,b)=>p.every((x,i)=>x>=b.min[i]-E&&x<=b.max[i]+E);
 function freeze(x){
   if(x&&typeof x==='object'&&!deeplyFrozenValues01.has(x)){
@@ -91,17 +132,29 @@ function surface(s,bounds){
   const materialValue={observedId:material.observedId,observedConfidence:material.observedConfidence,acoustic:material.acoustic?{energyReflection:material.acoustic.energyReflection,confidence:material.acoustic.confidence,kind:material.acoustic.kind,reason:material.acoustic.reason}:null};
   return {id:identifier(s.id),coordinateSpace,center,normal,u,v,half,corners,...(footprint?{footprint}:{}),motion:s.motion,reflectiveSide:s.reflectiveSide,provenance:{kind:s.provenance.kind,reference:identifier(s.provenance.reference)},confidence:s.confidence===null?null:confidence(s.confidence),material:materialValue,version:s.version,observedAt,validUntil,openings:holes};
 }
-export function createTile(input,{maximumSurfaces=limits.surfaces,maximumMissingRegions=limits.missingRegions}={}){
+export function createTile(input,options){
+ return createFiniteTile(input,options,limits.tileSide);
+}
+// The installed worker already binds the individual query regions to the
+// request. This wider extent is a coarse index for that disjoint geometry;
+// it grants no coverage and does not increase any finite face limit.
+export function createSourceAwareInstalledTile01(input,options){
+ if(input?.build!=='installed-static-collision01'||input.coverage!=='partial'||
+    !Array.isArray(input.surfaces)||input.surfaces.some(s=>s.provenance?.kind!=='derived'))
+  throw Error('source-aware installed broad-phase bounds require partial derived geometry');
+ return createFiniteTile(input,options,maximumInstalledIndexedSide01);
+}
+function createFiniteTile(input,{maximumSurfaces=limits.surfaces,maximumMissingRegions=limits.missingRegions}={},maximumTileSide){
   if(!Number.isInteger(maximumSurfaces)||maximumSurfaces<1||maximumSurfaces>maximumIndexedSurfaces)throw Error('bounded finite workset limit');
   if(!Number.isInteger(maximumMissingRegions)||maximumMissingRegions<1||maximumMissingRegions>maximumInstalledUnknownRegions01)throw Error('bounded unknown region workset limit');
   if(!input||input.schemaVersion!==1||input.coordinateSpace!==coordinateSpace||input.timeUnit!==timeUnit||!['complete-synthetic','partial'].includes(input.coverage))throw Error('unsupported tile schema, coordinates, time units or coverage');
-  const bounds=box(input.bounds),anchor=vector(input.listenerAnchor);if(!inBox(anchor,bounds))throw Error('listener anchor outside tile');
+  const bounds=box(input.bounds,maximumTileSide),anchor=vector(input.listenerAnchor);if(!inBox(anchor,bounds))throw Error('listener anchor outside tile');
   if(!Array.isArray(input.surfaces)||input.surfaces.length>maximumSurfaces)throw Error('surface limit');
   const surfaces=input.surfaces.map(s=>surface(s,bounds)).sort((a,b)=>a.id.localeCompare(b.id,'en'));
   if(new Set(surfaces.map(s=>s.id)).size!==surfaces.length)throw Error('duplicate surface observation');
   const geometricKeys=new Set();for(const s of surfaces){const support=s.footprint?s.footprint.map(([x,y])=>add(s.center,add(scale(s.u,x),scale(s.v,y)))):s.corners;const k=JSON.stringify(support.map(p=>p.join(',')).sort());if(geometricKeys.has(k))throw Error('duplicate coincident surface');geometricKeys.add(k);}
   const missing=input.missingRegions??[];if(!Array.isArray(missing)||missing.length>maximumMissingRegions)throw Error('missing region limit');
-  const missingRegions=missing.map(m=>{const b=box(m.bounds);if(!inBox(b.min,bounds)||!inBox(b.max,bounds))throw Error('unknown region outside tile');return {id:identifier(m.id),bounds:b,reason:identifier(m.reason)};}).sort((a,b)=>a.id.localeCompare(b.id,'en'));
+  const missingRegions=missing.map(m=>{const b=box(m.bounds,maximumTileSide);if(!inBox(b.min,bounds)||!inBox(b.max,bounds))throw Error('unknown region outside tile');return {id:identifier(m.id),bounds:b,reason:identifier(m.reason)};}).sort((a,b)=>a.id.localeCompare(b.id,'en'));
   if(new Set(missingRegions.map(m=>m.id)).size!==missingRegions.length)throw Error('duplicate unknown region');
   const createdAt=finite(input.createdAt,'creation time'),validUntil=finite(input.validUntil,'tile expiry');if(validUntil<=createdAt||!Number.isSafeInteger(input.version)||input.version<1||!Number.isSafeInteger(input.dynamicEpoch)||input.dynamicEpoch<0)throw Error('invalid tile lifetime/version');
   if(surfaces.some(s=>s.observedAt>createdAt||s.validUntil>validUntil))throw Error('surface lifetime outside tile snapshot');
@@ -184,7 +237,17 @@ function buildBoundsIndex(entries){
     if(rows.length<=16)return {min,max,entries:rows};const widths=max.map((x,i)=>x-min[i]),axis=widths.indexOf(Math.max(...widths));rows.sort((a,b)=>(a.min[axis]+a.max[axis])-(b.min[axis]+b.max[axis])||a.index-b.index);const middle=rows.length>>>1;return {min,max,left:node(rows.slice(0,middle)),right:node(rows.slice(middle))};}
   return node(entries);
 }
-function indexedCandidates(root,items,start,delta){const found=[],pending=[root];while(pending.length){const n=pending.pop();if(!hitsBox(start,delta,n))continue;if(n.entries){for(const e of n.entries)if(hitsBox(start,delta,e))found.push(e.index);}else{pending.push(n.left,n.right);}}found.sort((x,y)=>x-y);return found.map(i=>items[i]);}
+function indexedCandidateIndices(root,start,delta){
+ const found=[],pending=[root];
+ while(pending.length){
+  const node=pending.pop();
+  if(!hitsBox(start,delta,node))continue;
+  if(node.entries){for(const entry of node.entries)if(hitsBox(start,delta,entry))found.push(entry.index);}
+  else pending.push(node.left,node.right);
+ }
+ found.sort((a,b)=>a-b);
+ return found;
+}
 // One depth-first layout of the validated boxes serves every emitter. The
 // skip offset passes over a whole missed branch. Coordinates stay Float64 and
 // the slab divisions use the same tolerances as the scalar reference.
@@ -243,7 +306,7 @@ export function adoptSourceBoundBatchVisibility(tile,packet){
  if(surfaces)flatIndices.set(roots[0],surfaces);
  if(regions)flatIndices.set(roots[1],regions);
 }
-function flatCandidates(boxes,items,start,delta){
+function flatCandidateIndices(boxes,start,delta){
  const found=[];
  const x=start[0],y=start[1],z=start[2],dx=delta[0],dy=delta[1],dz=delta[2];
  const px=Math.abs(dx)<E,py=Math.abs(dy)<E,pz=Math.abs(dz)<E;
@@ -278,7 +341,7 @@ function flatCandidates(boxes,items,start,delta){
   if(boxes[row+7]>=0)found.push(boxes[row+7]);
  }
  found.sort((a,b)=>a-b);
- return found.map(i=>items[i]);
+ return found;
 }
 function planeDistance(point,surface){
   const c=surface.center,n=surface.normal;
@@ -310,11 +373,20 @@ export function querySegments(tile,segments){
 function finiteSegment(tile,start,end,reflectorId,surfaceIndices,flatSurfaces,flatRegions){
   const a=vector(start),b=vector(end),delta=sub(b,a);if(!inBox(a,tile.bounds)||!inBox(b,tile.bounds)||length(delta)<=E)throw Error('segment extent');
   const surfaceIndex=surfaceIndicesByTile.get(tile);
-  let selected=flatSurfaces?flatCandidates(flatSurfaces,tile.surfaces,a,delta):
-    surfaceIndices===null&&surfaceIndex?indexedCandidates(surfaceIndex,tile.surfaces,a,delta):tile.surfaces;
-  if(surfaceIndices!==null){if(!Array.isArray(surfaceIndices)||surfaceIndices.length>tile.surfaces.length||surfaceIndices.some((n,i)=>!Number.isSafeInteger(n)||n<0||n>=tile.surfaces.length||(i>0&&n<=surfaceIndices[i-1])))throw Error('invalid conservative surface indices');selected=surfaceIndices.map(i=>tile.surfaces[i]);}
+  let selected=tile.surfaces,indices=null;
+  if(surfaceIndices!==null){
+    if(!Array.isArray(surfaceIndices)||surfaceIndices.length>tile.surfaces.length||
+       surfaceIndices.some((n,i)=>!Number.isSafeInteger(n)||n<0||n>=tile.surfaces.length||(i>0&&n<=surfaceIndices[i-1])))
+      throw Error('invalid conservative surface indices');
+    selected=surfaceIndices.map(i=>tile.surfaces[i]);
+  }else if(flatSurfaces)indices=flatCandidateIndices(flatSurfaces,a,delta);
+  else if(surfaceIndex)indices=indexedCandidateIndices(surfaceIndex,a,delta);
   const hits=[],ambiguous=[];let surfaceTests=0;
-  for(const s of selected){surfaceTests++;const d0=planeDistance(a,s),d1=planeDistance(b,s),den=d0-d1;
+  // The owned indices are already in finite-support order. Read the immutable
+  // face directly where it is tested, without a second array of objects.
+  for(const candidate of indices??selected){
+    const s=indices===null?candidate:selected[candidate];
+    surfaceTests++;const d0=planeDistance(a,s),d1=planeDistance(b,s),den=d0-d1;
     if(Math.abs(den)<E){if(Math.abs(d0)<E&&hitsBox(a,delta,coplanarBox(s)))ambiguous.push(s.id);continue;}
     const t=d0/den;if(t< -E||t>1+E)continue;
     const p=[a[0]+delta[0]*t,a[1]+delta[1]*t,a[2]+delta[2]*t];if(!onPatch(s,p))continue;
@@ -322,8 +394,11 @@ function finiteSegment(tile,start,end,reflectorId,surfaceIndices,flatSurfaces,fl
     hits.push({id:s.id,t,point:p});
   }
   hits.sort((a,b)=>a.t-b.t||a.id.localeCompare(b.id,'en'));
-  const unknownIndex=unknownIndicesByTile.get(tile);
-  const unknown=(flatRegions?flatCandidates(flatRegions,tile.missingRegions,a,delta):
-    unknownIndex?indexedCandidates(unknownIndex,tile.missingRegions,a,delta):tile.missingRegions.filter(m=>hitsBox(a,delta,m.bounds))).map(m=>m.id);
+  const unknownIndex=unknownIndicesByTile.get(tile),regions=tile.missingRegions,unknown=[];
+  const regionIndices=flatRegions?flatCandidateIndices(flatRegions,a,delta):
+    unknownIndex?indexedCandidateIndices(unknownIndex,a,delta):null;
+  if(regionIndices!==null){
+    for(const index of regionIndices)unknown.push(regions[index].id);
+  }else for(const region of regions)if(hitsBox(a,delta,region.bounds))unknown.push(region.id);
   return {visibility:hits.length?'blocked':ambiguous.length||unknown.length||tile.coverage==='partial'?'unknown':'clear',hits,ambiguous,unknown,surfaceTests,claim:'Visibility within represented geometry only'};
 }

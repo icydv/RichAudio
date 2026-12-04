@@ -72,6 +72,7 @@ export class AcousticAcceleration {
   async query(tile,segments,{generation=0}={}){
     if(!Array.isArray(segments)||segments.length>16384||!Number.isInteger(generation)||generation<0||generation>0xffffffff)
       throw Error('Bounded acoustic visibility batch');
+    this.staticSegments?.observeGeometryEpoch(generation);
     const pairs=segments.length*tile.surfaces.length,key=Math.floor(Math.log2(Math.max(1,pairs)));
     this.totals.requests++;this.totals.cartesianReferenceSurfacePairs+=pairs;
     if(this.closed||this.requested==='cpu')return this.useCpu(tile,segments,this.closed?'backend-closed':null,key);

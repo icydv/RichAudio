@@ -31,6 +31,35 @@ test('a fleet visibility batch preserves each leg, endpoint contact and unknown 
  assert.deepEqual(geometry.querySegments(tile,[]),[]);
  assert.throws(()=>geometry.querySegments(tile,[{a:source,b:source}]),/segment extent/);
 });
+test('indexed visibility reads candidate contacts and gaps without materializing object lists',()=>{
+ const data=input(256);
+ data.missingRegions=Array.from({length:40},(_,index)=>({id:'gap-'+index,
+  bounds:{min:[index-20,-1,-1],max:[index-19,1,1]},reason:'test-gap'}));
+ const tile=createTile(data,{maximumSurfaces:512,maximumMissingRegions:64});
+ const face=tile.surfaces[3];
+ const legs=[{a:[face.center[0],face.center[1],-2],b:[face.center[0],face.center[1],2]},
+  {a:[-20,0,0],b:[20,0,0]}];
+ const expected=legs.map(({a,b})=>querySegment(tile,a,b));
+ assert(expected[0].hits.some(hit=>hit.id===face.id));
+ assert.equal(expected[1].unknown.length,40);
+ const indexedObjects=new Set([...tile.surfaces,...tile.missingRegions]);
+ const map=Array.prototype.map;
+ for(const kind of ['tree','flat']){
+  if(kind==='flat')geometry.prepareBatchVisibility(tile);
+  let materialized=0;
+  Array.prototype.map=function(...args){
+   const result=Reflect.apply(map,this,args);
+   if(result.some(value=>indexedObjects.has(value)))materialized++;
+   return result;
+  };
+  let actual;
+  try{actual=geometry.querySegments(tile,legs);}
+  finally{Array.prototype.map=map;}
+  assert.deepEqual(actual,expected);
+  assert.equal(materialized,0,kind+' should use ordered indices without allocating a candidate object list');
+ }
+});
+
 test('prepared batch indices are context bound and own their finite work storage',()=>{
  const data=input(256),tile=createTile(data,{maximumSurfaces:512});
  const received=structuredClone(tile),tree=structuredClone(geometry.preparedTileIndexTransfer01(tile));
