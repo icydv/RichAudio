@@ -58,3 +58,11 @@ dist/
 !/evidence/phase2.1/live-attempt-*/post-rollback-integrity.json
 !/evidence/phase2.1/live-attempt-*/game-executable-metadata.json
 !/evidence/phase2.1/live-attempt-*/startup-binary-versions.json
+
+# Locally prepared audio and acoustic cache files.
+*.f32le
+*.f32
+*.pcm
+*.rasoundmap-context
+*.ratile
+*.pending
