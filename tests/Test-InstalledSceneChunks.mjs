@@ -12,7 +12,9 @@ import {InstalledSceneService01} from '../src/acoustics/world/installed-scene-se
 import {registerPreparedSoundMapGeometry01} from '../src/acoustics/streaming/soundmap-telemetry.mjs';
 import {CausalSimulation, StreamingRenderer} from '../src/acoustics/streaming/causal.mjs';
 import {preparedGpuGeometry01} from '../src/acoustics/gpu/geometry.mjs';
-import {querySegment} from '../src/acoustics/research/local-geometry.mjs';
+import {querySegment,adoptSourceBoundTileTransfer01,bindInstalledSegmentRenewal,preparedTileIndexTransfer01}
+  from '../src/acoustics/research/local-geometry.mjs';
+import {AcousticAcceleration} from '../src/acoustics/streaming/acoustic-backend.mjs';
 
 // Two walls form a corridor. Additional small ground triangles exercise several
 // transport chunks while leaving the finite wall-to-wall return unobstructed.
@@ -248,6 +250,42 @@ test('ten moving emitters renew an identical street cube from the admitted suppo
     assert.equal(next.scene.materials, first.scene.materials);
     assert.equal(first.scene.tile.surfaces[0].validUntil, 1000);
     assert.equal(next.scene.tile.surfaces[0].validUntil, 1160);
+    const segments = [{a:[0,0,1], b:[0,4,2]}, {a:[-4,0,1], b:[4,0,1]}];
+    const reversed = segments.map(({a,b}) => ({a:b,b:a}));
+    const cached = new AcousticAcceleration({reuseStaticSegments:true});
+    const uncached = new AcousticAcceleration();
+    const interrupted = new AcousticAcceleration({reuseStaticSegments:true});
+    try {
+      const originalResults = await cached.query(first.scene.tile, segments, {generation:1});
+      assert.equal(originalResults[0].visibility, 'blocked');
+      assert(originalResults[0].hits.length > 0);
+      const renewedResults = await cached.query(next.scene.tile, segments, {generation:2});
+      assert.deepEqual(renewedResults, originalResults.map(result => ({...result,surfaceTests:0})));
+      assert.equal(cached.diagnostics().reusedCpuVisibilitySegments, segments.length);
+      assert.deepEqual(await cached.query(next.scene.tile, reversed, {generation:2}),
+        await uncached.query(next.scene.tile, reversed, {generation:2}));
+      assert.equal(cached.diagnostics().reusedCpuVisibilitySegments, segments.length);
+      await interrupted.query(first.scene.tile, segments, {generation:1});
+      assert.deepEqual(await interrupted.query(next.scene.tile, segments, {generation:3}),
+        await uncached.query(next.scene.tile, segments, {generation:3}));
+      assert.equal(interrupted.diagnostics().reusedCpuVisibilitySegments, 0);
+      const nextTile = next.scene.tile;
+      const index = preparedTileIndexTransfer01(nextTile);
+      const addedRegion = Object.freeze({
+        id:'authored-gap', reason:'surface-capacity',
+        bounds:Object.freeze({min:Object.freeze([-1,-1,0]),max:Object.freeze([1,1,2])}),
+      });
+      const changed = Object.freeze({...nextTile, missingRegions:Object.freeze([...nextTile.missingRegions,addedRegion])});
+      adoptSourceBoundTileTransfer01(changed,index);
+      bindInstalledSegmentRenewal(nextTile,changed);
+      const changedResults = await interrupted.query(changed,segments,{generation:4});
+      assert(changedResults[1].unknown.includes(addedRegion.id));
+      assert.equal(interrupted.diagnostics().reusedCpuVisibilitySegments, 0);
+    } finally {
+      cached.close();
+      uncached.close();
+      interrupted.close();
+    }
     const moved = await read(2, {listener:[4.1,0,1]});
     assert.equal(moved.receipt.lifecycle01.workerProfile01.transfer.packedFaces, 513);
     const generation = await read(3, {listener:[4.1,0,1], generation:2});

@@ -22,7 +22,7 @@ export function effectiveExplicitResources02(input,{xmlGrant,nativeGrant}={}){
  return freeze({converter:explicitResourceConverter02,worldDigest,effective:selected.filter(e=>!e.deleted),tombstones:selected.filter(e=>e.deleted).map(e=>e.path),authority:xml?xmlGrant.authority:native?'reviewed-static-native08':'original-authored-parser-fixtures',installedWorldVerified:false});
 }
 const sub=(a,b)=>a.map((x,i)=>x-b[i]),dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-function trianglePanel(triangle,id,{xml=false,derived=false}={}){
+export function trianglePanel(triangle,id,{xml=false,derived=false}={}){
  const normal=triangleNormal(triangle.positions);requireWorld(normal,'nondegenerate placed triangle');const center=[0,1,2].map(i=>triangle.positions.reduce((s,p)=>s+p[i],0)/3),edge=sub(triangle.positions[1],triangle.positions[0]),length=Math.hypot(...edge),u=edge.map(v=>v/length),v=cross(normal,u);
  const footprint=triangle.positions.map(p=>{const d=sub(p,center);return [dot(d,u),dot(d,v)];}),half=[0,1].map(i=>Math.max(...footprint.map(p=>Math.abs(p[i]))));
  return {id,coordinateSpace,center,normal,u,half,footprint,motion:'static',reflectiveSide:'both',provenance:{kind:derived?'derived':'synthetic',reference:xml?(derived?'review-policy-static-xml05':'original-reference-xml05'):'original-binary-resource02'},confidence:derived?null:1,

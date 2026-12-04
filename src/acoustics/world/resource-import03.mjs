@@ -32,6 +32,10 @@ function decodedResource(entry,packet,bytes,parser,layout,nativeGrant){
  const decoded=nativeGrant?parseAdmittedNativeResource08(packet.decodedJson,{resourceId:entry.id,sourceSHA256:entry.sha256,grant:nativeGrant}):JSON.parse(packet.decodedJson);requireWorld(decoded?.kind==='CodeWalkerExplicitStaticResource02'&&decoded.resourceKind===entry.kind&&decoded.sourceSHA256===entry.sha256&&decoded.bytes===entry.bytes&&decoded.sourceAuthority===authority&&decoded.parserMvid===packet.parserMvid,'normalized resource source binding');
  return decoded;
 }
+export function decodeOriginalGen9Resource03(entry,packet,bytes,parserSha256){
+ requireWorld(['ymap','ytyp','ybn'].includes(entry?.kind)&&hex(parserSha256),'Explicit original Gen9 parser/format required');
+ return decodedResource(entry,packet,bytes,{sha256:parserSha256},'gen9');
+}
 export function xmlPacket05(resource,witness){
  const grant=validateXmlWitness05(witness),r=grant.resources.find(r=>r.id===resource.id);requireWorld(r&&r.kind===resource.kind&&r.xmlSHA256===resource.xmlSHA256&&r.xmlBytes===resource.bytes&&r.decodedSHA256===digest(resource.normalized),'admitted actual XML packet identity');const decodedJson=canonical(resource.normalized);
  return freeze({schema:1,kind:'CodeWalkerBoundedXml05',inputFormat:'codewalker-xml05',resourceKind:resource.kind,sourceSHA256:resource.xmlSHA256,bytes:resource.bytes,sourceAuthority:'unqualified-codewalker-xml-export',parserSourceCommit:codeWalkerSource03,parserSHA256:grant.decoderSHA256,installedResourceVerified:false,runtimeActivationVerified:false,gameFilesRead:false,decodedJson,decodedSHA256:byteDigest(Buffer.from(decodedJson)),parserMvid:codeWalkerXmlRevision05,qualificationDigest:grant.qualificationDigest});

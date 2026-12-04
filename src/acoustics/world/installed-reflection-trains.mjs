@@ -1,4 +1,4 @@
-import {onPatch} from '../research/local-geometry.mjs';
+import {cross,dot,onPatch,sub} from '../research/local-geometry.mjs';
 import {preparePathGeometry, finishPathGeometry, reflectionPlaneId, sharedReflectionEdge,
   distanceToReflectionEdge} from '../engine/paths.mjs';
 
@@ -22,7 +22,7 @@ function boundsFor(surface) {
   if (!bounds) {
     const points = surface.footprint?.map(([u,v]) => surface.center.map((x,i) =>
       x + u * surface.u[i] + v * surface.v[i])) ?? surface.corners;
-    bounds = {min:[0,1,2].map(i=>Math.min(...points.map(p=>p[i]))),
+    bounds = {points,min:[0,1,2].map(i=>Math.min(...points.map(p=>p[i]))),
       max:[0,1,2].map(i=>Math.max(...points.map(p=>p[i]))),
       area:surface.footprint ? surface.footprint.reduce((sum,[u,v],i,polygon)=>{
         const next=polygon[(i+1)%polygon.length];
@@ -33,6 +33,27 @@ function boundsFor(surface) {
   return bounds;
 }
 
+
+function sharedShallowWallEdge(face, other) {
+  // Nominate a separate face only across a real, sub-degree wall bend.
+  // This does not change coplanar path identity or accept a reflection.
+  if (Math.abs(dot(face.normal,other.normal)) < Math.cos(Math.PI/360)) return null;
+  const {points: first} = boundsFor(face), {points: second,min,max} = boundsFor(other);
+  const inside = p => p.every((v,i)=>v >= min[i]-1e-8 && v <= max[i]+1e-8);
+  const same = (a,b) => a.every((v,i)=>Math.abs(v-b[i])<=1e-8);
+  for (const [i,a] of first.entries()) {
+    const b = first[(i+1)%first.length];
+    if (!inside(a) || !inside(b)) continue;
+    for (const [j,p] of second.entries()) {
+      const q = second[(j+1)%second.length];
+      if (!(same(a,p)&&same(b,q) || same(a,q)&&same(b,p))) continue;
+      const across = cross(face.normal,sub(b,a));
+      if (dot(sub(face.center,a),across)*dot(sub(other.center,a),across)>=0) continue;
+      if (reflectionPlaneId(face)!==reflectionPlaneId(other)) return [a,b];
+    }
+  }
+  return null;
+}
 function apparentArea(face,area,point) {
   const x=point[0]-face.center[0], y=point[1]-face.center[1], z=point[2]-face.center[2];
   const distance=Math.max(.25, Math.hypot(x,y,z));
@@ -185,6 +206,33 @@ export function discoverInstalledReflectionTrains(tile, poses, listener, materia
     for(const [id] of [...neighbours].sort(([a,x],[b,y])=>x-y||a.localeCompare(b))) {
       if(ids.size===limit) break;
       ids.add(id); stats.continuitySupports++;
+    }
+  }
+  // Adjacent triangles on a slightly bent wall have distinct planes. Keep a
+  // bounded independent route in spare capacity instead of expanding either
+  // finite footprint or treating the two faces as one continuous mixer path.
+  stats.shallowWallSequences=0;
+  const wallReturns=admitted.filter(route=>route.ids.length===1 && Math.abs(route.plan.surfaces[0].normal[2])<.7);
+  if (ids.size<limit && sequences.length<63 && wallReturns.length) {
+    const wallFaces=tile.surfaces.filter(face=>Math.abs(face.normal[2])<.7);
+    const seedIds=new Set(sequences.filter(route=>route.length===1).map(route=>route[0]));
+    const alternate=new Map();
+    for (const {plan,pressure} of wallReturns) {
+      const [face]=plan.surfaces;
+      for (const other of wallFaces) {
+        if (seedIds.has(other.id)) continue;
+        const edge=sharedShallowWallEdge(face,other);
+        if (!edge) continue;
+        const score=distanceToReflectionEdge(plan.points[0],edge)/pressure;
+        alternate.set(other.id,Math.min(score,alternate.get(other.id)??Infinity));
+      }
+    }
+    for (const [id] of [...alternate].sort(([a,x],[b,y])=>x-y||a.localeCompare(b))) {
+      if (sequences.length===63) break;
+      if (!ids.has(id) && ids.size===limit) continue;
+      ids.add(id);
+      sequences.push([id]);
+      stats.shallowWallSequences++;
     }
   }
   return {ids:[...ids],sequences,report};

@@ -12,6 +12,12 @@ function measured01(profile,key,operation){if(!profile)return operation();const 
 function read01(file,profile){const bytes=measured01(profile,'fileReadMs',()=>fs.readFileSync(file));if(profile){profile.fileReadCalls++;profile.fileReadLogicalBytes+=bytes.length;}return bytes;}
 function hash01(bytes,profile){if(profile)profile.sha256Calls++;return measured01(profile,'sha256Ms',()=>sha256(bytes));}
 const validBounds=b=>b&&['min','max'].every(k=>Array.isArray(b[k])&&b[k].length===3&&b[k].every(v=>Number.isFinite(v)&&Math.abs(v)<=1e9))&&b.min.every((v,i)=>v<=b.max[i]);
+export function collisionWorksetChunks01(index,query){
+ return Array.isArray(query)?[...new Set(query.flatMap(box=>queryChunkIds(index,box)))].sort((a,b)=>a-b):queryChunkIds(index,query);
+}
+export function collisionWorksetUnknowns01(index,query){
+ return Array.isArray(query)?[...new Set(query.flatMap(box=>queryUnknownRegions(index,box)))]:queryUnknownRegions(index,query);
+}
 export function loadCollisionResource(indexPath,{expectedSHA256,profile01=null}={}){
  profile01=profile01Sink(profile01);
  const absolute=path.resolve(indexPath),stat=fs.statSync(absolute);if(stat.size>67108864)throw Error('index byte limit');
@@ -33,13 +39,14 @@ export function loadCollisionResource(indexPath,{expectedSHA256,profile01=null}=
  const directory=path.dirname(absolute);
  function queryPrepared01(query,{maxChunks=16,maxTriangles=131072,maximumAnalyticErrorMetres=.05,maximumAnalyticPrimitives=128,nativeBounds=null,profile01:queryProfile01=profile01,components,owner}={}){
   queryProfile01=profile01Sink(queryProfile01);if(!components||typeof owner!=='string')throw Error('owned immutable component cache required');
+  if(Array.isArray(query)&&(!query.length||query.length>32||!query.every(validBounds)))throw Error('bounded installed collision query union');
   if(!Number.isSafeInteger(maxChunks)||maxChunks<1||maxChunks>256||!Number.isSafeInteger(maxTriangles)||maxTriangles<1||maxTriangles>meshLimits.triangles)throw Error('query resource limits');
-  const ids=queryChunkIds(index,query),nativeTriangleRecords=ids.reduce((n,id)=>n+chunks[id].count,0);if(ids.length>maxChunks||nativeTriangleRecords>maxTriangles)throw Error('query candidate limit');
+  const ids=collisionWorksetChunks01(index,query),nativeTriangleRecords=ids.reduce((n,id)=>n+chunks[id].count,0);if(ids.length>maxChunks||nativeTriangleRecords>maxTriangles)throw Error('query candidate limit');
   const handles=[];for(const id of ids){const chunk=chunks[id],file=path.join(directory,chunk.file),info=fs.lstatSync(file);if(!info.isFile()||info.isSymbolicLink()||info.size!==chunk.bytes)throw Error('chunk byte size/type');handles.push(components.native(owner,chunk,read01(file,queryProfile01),queryProfile01));}
   let triangleRecords=nativeTriangleRecords;const represented=new Set(),analyticUnknown=[],analytics={available:analytic?.primitives.length??0,candidates:0,approximated:0,unknown:0,triangles:0,maximumErrorMetres:0,representation:'optional-compact-affine-analytic01'};
   if(analyticIndex){
    if(!Number.isInteger(maximumAnalyticPrimitives)||maximumAnalyticPrimitives<1||maximumAnalyticPrimitives>1024||!Number.isFinite(maximumAnalyticErrorMetres)||maximumAnalyticErrorMetres<.001||maximumAnalyticErrorMetres>.25||nativeBounds!==null&&!validBounds(nativeBounds))throw Error('bounded local analytic controls');
-   const candidates=queryChunkIds(analyticIndex,query);analytics.candidates=candidates.length;
+   const candidates=collisionWorksetChunks01(analyticIndex,query);analytics.candidates=candidates.length;
    for(let n=0;n<candidates.length;n++){
     const p=analytic.primitives[candidates[n]],key=p.node+':'+p.polygon+':'+p.sourceFamily,remaining=Math.min(2048,maxTriangles-triangleRecords),outside=nativeBounds?Math.max(0,...p.bounds.min.map((v,i)=>nativeBounds.min[i]-v),...p.bounds.max.map((v,i)=>v-nativeBounds.max[i])):0;
     const prepared=n>=maximumAnalyticPrimitives||remaining<8||outside>.001?{handle:null,metadata:{state:'unknown',reason:outside>.001?'analytic-outside-native-cache-bounds':'analytic-local-capacity',bounds:p.bounds}}:components.analytic(owner,p,{maximumErrorMetres:maximumAnalyticErrorMetres,maximumTriangles:remaining},queryProfile01),approximation=prepared.metadata;
@@ -47,8 +54,14 @@ export function loadCollisionResource(indexPath,{expectedSHA256,profile01=null}=
     else{analytics.unknown++;analyticUnknown.push({family:p.sourceFamily,node:p.node,polygon:p.polygon,bounds:p.bounds,basis:'analytic-envelope-transformed',reason:approximation.reason});}
    }
   }
-  const unknownRegions=queryUnknownRegions(index,query).filter(region=>!represented.has(region.compactAnalyticPrimitive01??'')),known=new Set(unknownRegions.map(r=>r.node+':'+r.polygon+':'+r.family));for(const region of analyticUnknown)if(!known.has(region.node+':'+region.polygon+':'+region.family))unknownRegions.push(region);
-  const references=handles.flatMap(handle=>components.select(handle,query));return {coordinateSpace:index.coordinateSpace,placement:index.placement,coverage:index.coverage,worldPlacementVerified:false,candidateChunks:ids,references,triangleRecords,nativeTriangleRecords,unknownRegions,analytic:analytics};
+  const unknownRegions=collisionWorksetUnknowns01(index,query).filter(region=>!represented.has(region.compactAnalyticPrimitive01??'')),known=new Set(unknownRegions.map(r=>r.node+':'+r.polygon+':'+r.family));for(const region of analyticUnknown)if(!known.has(region.node+':'+region.polygon+':'+region.family))unknownRegions.push(region);
+  const references=Array.isArray(query)?handles.flatMap(handle=>{
+   const selected=new Map();
+   for(const box of query)for(const reference of components.select(handle,box))
+    if(!selected.has(reference.recordIndex))selected.set(reference.recordIndex,reference);
+   return [...selected.values()];
+  }):handles.flatMap(handle=>components.select(handle,query));
+  return {coordinateSpace:index.coordinateSpace,placement:index.placement,coverage:index.coverage,worldPlacementVerified:false,candidateChunks:ids,references,triangleRecords,nativeTriangleRecords,unknownRegions,analytic:analytics};
  }
  return {index,indexSHA256,indexIntegrity:expectedSHA256===undefined?'unbound-private-index':'expected-sha256-verified',verifyIntegrity(){
   // The converter validated every coordinate before publishing these exact

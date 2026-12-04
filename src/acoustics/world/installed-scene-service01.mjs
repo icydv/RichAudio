@@ -108,10 +108,13 @@ export class InstalledSceneService01 {
   this.#interiorKey01=null;
   if(this.#consumerInteriorKey01)this.invalidateConsumer01('interior-observation-changed',at);
  }
- updateWindow({listener,sources=[],sourceLayout=null,generation,geometryTimeMs,durationMs=1000,radius=32,maximumSurfaces=2048,adaptiveRadius=true,engine={},cameraInterior01,surroundingWorkset01=false,localSurfaceTarget01,prepareSoundMapGeometry01=!this.#consumer01}={}){
+ updateWindow({listener,sources=[],sourceLayout=null,generation,geometryTimeMs,durationMs=1000,radius=32,maximumSurfaces=2048,adaptiveRadius=true,engine={},cameraInterior01,surroundingWorkset01=false,localSurfaceTarget01,prepareSoundMapGeometry01=!this.#consumer01,sourceAwareWorkset01=false}={}){
   requireWorld(!this.closed&&!this.failed&&this.#readiness01.stopAt===null,'active installed scene service');listener=vector(listener);requireWorld(Array.isArray(sources)&&sources.length<=15,'bounded installed source window');sources=sources.map(vector);
   requireWorld(Number.isSafeInteger(generation)&&generation>0&&(this.latestGeneration===null||generation>=this.latestGeneration)&&Number.isFinite(geometryTimeMs)&&geometryTimeMs>=0&&Number.isFinite(durationMs)&&durationMs>0&&durationMs<=1000&&engine&&typeof engine==='object'&&!Array.isArray(engine),'fresh bounded installed scene request');
   requireWorld(Number.isFinite(radius)&&radius>=1&&radius<=32&&Number.isInteger(maximumSurfaces)&&maximumSurfaces>=1&&maximumSurfaces<=4096&&(localSurfaceTarget01===undefined||Number.isInteger(localSurfaceTarget01)&&localSurfaceTarget01>=64&&localSurfaceTarget01<=maximumSurfaces)&&typeof adaptiveRadius==='boolean'&&typeof prepareSoundMapGeometry01==='boolean'&&typeof surroundingWorkset01==='boolean','bounded installed acoustic workset');
+  requireWorld(typeof sourceAwareWorkset01==='boolean'&&(!sourceAwareWorkset01||!this.config.resourceIds&&
+   !interiorObservationKey01(cameraInterior01)&&Array.isArray(sourceLayout)&&sourceLayout.every(row=>row&&typeof row==='object')),
+   'source-aware cells need identified emitters and the complete exterior metadata view');
   const sample=sourceLayout===null?null:emitterWorkloadSample(sourceLayout,sources);
   const sourceLayoutKey=sample?.layoutKey??null,poseKey=sample?.poseKey??null;
   const moving=!!sample && (sample.moving || this.lastLayoutKey===sourceLayoutKey && this.lastPoseKey!==poseKey);
@@ -129,14 +132,33 @@ export class InstalledSceneService01 {
   }else this.withdrawCameraInterior01(requestedAt);
   if(interiorActivation01)durationMs=Math.min(durationMs,interiorActivation01.durationMs);
   if(this.latestGeneration!==null&&generation!==this.latestGeneration)this.invalidateConsumer01('source-generation-changed',requestedAt);this.#readiness01.observation(requestedAt,generation);this.latestGeneration=generation;this.stats.requests++;if(this.pending){this.stats.coalesced++;this.#finish(this.pending.diagnostic01,'coalesced-before-dispatch',requestedAt);}
-  this.pending={requestId,requestedAt,expiresAt:requestedAt+durationMs,request:{listener,sources,sourceLayoutKey,generation,geometryTimeMs,durationMs,radius,maximumSurfaces,adaptiveRadius,engine:engineCopy,interiorActivation01,surroundingWorkset01,localSurfaceTarget01,prepareSoundMapGeometry01}};this.pending.transfer=this.adopter.retainedTransfer(this.pending.request,moving,poseKey);
+  this.pending={requestId,requestedAt,expiresAt:requestedAt+durationMs,request:{listener,sources,sourceLayoutKey,generation,geometryTimeMs,durationMs,radius,maximumSurfaces,adaptiveRadius,engine:engineCopy,interiorActivation01,surroundingWorkset01,localSurfaceTarget01,prepareSoundMapGeometry01,
+   ...(sourceAwareWorkset01?{sourceAwareWorkset01,sourceLayout:sourceLayout.map(({vehicle,role,moving,authority01})=>({vehicle,role,moving,...(authority01?{authority01:{...authority01}}:{})}))}:{})}};this.pending.transfer=this.adopter.retainedTransfer(this.pending.request,moving,poseKey);
   this.pending.supportTransferKey=this.pending.transfer?.key??null;
   this.pending.cadence01=sceneDispatchCadence01(this.pending.request);this.pending.requestClass01=this.pending.supportTransferKey??sceneReadinessRequestClass01(this.pending.request);if(this.latestRequestClass01&&this.latestRequestClass01!==this.pending.requestClass01){this.#readiness01.resetWorkload(requestedAt);clearTimeout(this.dispatchTimer);this.dispatchTimer=null;}this.latestRequestClass01=this.pending.requestClass01;this.pending.consumerWorkloadKey=this.#consumerWorkloadKey01;this.pending.consumerWorkloadRevision=this.#consumerWorkloadRevision01;this.pending.diagnostic01=this.#record(this.pending);this.#schedule();
   return {requestId,requestedAt,expiresAt:requestedAt+durationMs,coalescedLatest:true};
  }
+ #sourceCurrent01(row,at){
+  return !row.authority01||at<row.authority01.expiresAt&&(this.#consumer01?.installedSourceAuthorityCurrent01?.(row,at)??true);
+ }
+ #filterSourceRequest01(pending,at){
+  const request=pending.request;
+  if(!request.sourceAwareWorkset01)return;
+  const sourceLayout=[],sources=[];
+  for(const [index,row] of request.sourceLayout.entries())if(this.#sourceCurrent01(row,at)){
+   sourceLayout.push(row);sources.push(request.sources[index]);
+  }
+  pending.diagnostic01.withheldSourceEmittersAtDispatch01=request.sourceLayout.length-sourceLayout.length;
+  if(sourceLayout.length===request.sourceLayout.length)return;
+  pending.request={...request,sources,sourceLayout,sourceLayoutKey:emitterWorkloadSample(sourceLayout,sources).layoutKey};
+  pending.requestClass01=sceneReadinessRequestClass01(pending.request);
+  this.latestRequestClass01=pending.requestClass01;
+  this.#readiness01.resetWorkload(at);
+ }
  #schedule(){const now=performance.now();this.#refreshReadiness01(now);if(this.closed||this.failed||this.#readiness01.stopAt!==null||!this.ready||this.active||!this.pending||this.dispatchTimer!==null)return;const eligible=this.#metadataResumeUrgent01&&this.#consumer01?Math.max(now,this.lastDispatch+this.pending.cadence01.minimum):this.#consumer01?this.#readiness01.dispatchAt(now,this.lastDispatch,this.pending):Math.max(now,this.lastDispatch+this.unmanagedIntervalMs01);this.scheduledEligibility01=eligible;const delay=eligible-now;if(delay>0){this.dispatchTimer=setTimeout(()=>{this.dispatchTimer=null;this.#dispatch();},Math.ceil(delay));}else this.#dispatch();}
  #dispatch(){if(this.closed||this.failed||this.#readiness01.stopAt!==null||!this.ready||this.active||!this.pending)return;const now=performance.now(),minimum=this.#consumer01?this.pending.cadence01.minimum:this.unmanagedIntervalMs01;if(now-this.lastDispatch<minimum){this.#schedule();return;}const pending=this.pending;this.pending=null;
   if(now>=pending.expiresAt){this.stats.pendingExpired++;this.#finish(pending.diagnostic01,'expired-before-dispatch',now);this.#emit();return;}
+  this.#filterSourceRequest01(pending,now);
   const env=this.#readiness01.envelope();if(this.#consumer01&&this.#readiness01.active&&env&&now+env.processingMilliseconds>=pending.expiresAt){this.#finish(pending.diagnostic01,'insufficient-successor-request-budget',now);this.#emit();return;}
   if(Number.isFinite(this.lastDispatch)){const elapsed=now-this.lastDispatch;this.stats.minimumDispatchIntervalMs=this.stats.minimumDispatchIntervalMs===null?elapsed:Math.min(this.stats.minimumDispatchIntervalMs,elapsed);}this.#readiness01.dispatch(now,this.scheduledEligibility01);this.lastDispatch=now;this.#metadataResumeUrgent01=false;this.active=pending;this.state='loading-cached-regions';this.stats.dispatched++;
   pending.dispatchedAt=now;pending.diagnostic01.dispatchedAt=now;pending.diagnostic01.dispatchEligibleAt=this.scheduledEligibility01;pending.diagnostic01.requestWaitMilliseconds=now-pending.requestedAt;pending.diagnostic01.outcome='dispatched';this.stats.maximumRequestWaitMs=Math.max(this.stats.maximumRequestWaitMs,now-pending.requestedAt);
@@ -223,6 +245,8 @@ export class InstalledSceneService01 {
    const scene=this.adopter.adopt(message,{catalogSHA256:this.catalogBinding,requestId:active.requestId,bindingEpoch:this.bindingEpoch,...active.request});
    const admittedAt=performance.now(),validationMs=admittedAt-before;diagnostic.admittedAt=admittedAt;diagnostic.validationMilliseconds=validationMs;this.stats.maximumValidationMs=Math.max(this.stats.maximumValidationMs,validationMs);
    if(admittedAt>=active.expiresAt){this.stats.staleResults++;this.stats.expiredDuringAdoption++;this.#finish(diagnostic,'expired-during-adoption',admittedAt);this.#emit();this.#schedule();return;}
+   if(active.request.sourceAwareWorkset01)diagnostic.withheldSourceEmittersAtReturn01=
+    active.request.sourceLayout.filter(row=>!this.#sourceCurrent01(row,admittedAt)).length;
    const admissionMs=admittedAt-active.requestedAt;this.stats.maximumAdmissionMs=Math.max(this.stats.maximumAdmissionMs,admissionMs);
    this.#finish(diagnostic,'published',admittedAt);
    const receipt=Object.freeze({requestedAt:active.requestedAt,admittedAt,admissionMs,validationMs,expiresAt:active.expiresAt,requestId:active.requestId,generation:active.request.generation,geometryTimeMs:active.request.geometryTimeMs,durationMs:active.request.durationMs,cameraInteriorKey01:interiorObservationKey01(active.request.interiorActivation01),catalogSHA256:this.catalogBinding,bindingEpoch:this.bindingEpoch,packetDigest:message.packetDigest,prepareSoundMapGeometry01:active.request.prepareSoundMapGeometry01,preparedSoundMapGeometry:message.preparedSoundMapGeometry,workerPreparationMilliseconds:message.workerPreparationMilliseconds,workerMemory:Object.freeze({...message.memory}),lifecycle01:freeze(structuredClone(diagnostic)),clock01:Object.freeze({...this.clock01,verified:true})});

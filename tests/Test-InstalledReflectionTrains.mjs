@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {originalInstalledCache01} from './fixtures/InstalledStaticCache01.mjs';
 import {InstalledStaticWorld01, installedStaticSceneMetadata01, encodeInstalledStaticScene01,
   decodeInstalledStaticScene01} from '../src/acoustics/world/installed-static-scene01.mjs';
-import {candidatePaths, pathGeometry, solvePath} from '../src/acoustics/engine/paths.mjs';
-import {trajectory} from '../src/acoustics/engine/contracts.mjs';
+import {candidatePaths, finishPathGeometry, pathGeometry, preparePathGeometry, solvePath} from '../src/acoustics/engine/paths.mjs';
+import {acousticScene, trajectory} from '../src/acoustics/engine/contracts.mjs';
 import {CausalSimulation} from '../src/acoustics/streaming/causal.mjs';
-import {createTile} from '../src/acoustics/research/local-geometry.mjs';
+import {createTile, querySegments} from '../src/acoustics/research/local-geometry.mjs';
 import {sceneInput, patch} from './fixtures/acoustics-scenes.mjs';
 
 // The north wall has an opening centred on its single-bounce point. Its two
@@ -30,6 +30,59 @@ const source=[-6,0,1.1], listener=[6,0,1.1];
 const request={listener,sources:[source],session:'b'.repeat(32),generation:1,durationMs:3000,
   radius:20,maximumSurfaces:128,engine:{order:2,maxReflectors:16,installedReflectionTrains:true}};
 const centres=path=>path.surfaces.map(s=>Math.round(s.center[1])).join(',');
+
+test('two emitters use one visibility result batch without copying the ordered leg ranges',()=>{
+  const cache=street(),world=new InstalledStaticWorld01(cache);
+  try{
+    const scene=world.window(request);
+    const prepare=()=>{
+      const sim=new CausalSimulation(scene);
+      for(const time of [0,.05,.1])sim.observe({time,session:'visibility-order',listener:{position:listener},
+        sources:[{id:'engine',position:source},{id:'exhaust',position:[-5.99,0,1.1]}]});
+      return {sim,frame:sim.prepareUpdate(.1)};
+    };
+    const baseline=prepare(),candidate=prepare();
+    // The scalar query path solves each leg directly without using any batch offsets.
+    const expected=baseline.sim.completeUpdate(baseline.frame);
+    assert.deepEqual(expected.paths.map(p=>p.sourceId).filter((id,i,all)=>all.indexOf(id)===i),['engine','exhaust']);
+    assert.ok(expected.paths.some(p=>p.order===3),'exercise a range of four legs');
+    const results=querySegments(scene.tile,candidate.frame.segments);
+    Object.defineProperty(results,'slice',{value:()=>assert.fail('copied a path range from the visibility batch')});
+    assert.deepEqual(candidate.sim.completeUpdate(candidate.frame,results),expected);
+    assert.deepEqual(candidate.sim.previous,baseline.sim.previous);
+  }finally{world.close();cache.close();}
+});
+
+test('visibility keeps ordered blockers and uncertainty without copying per-leg hits',()=>{
+  const cache=street(),world=new InstalledStaticWorld01(cache);
+  const reportWithoutFiltering=(geometry,segments)=>{
+    const results=querySegments(geometry.scene.tile,segments);
+    for(const {hits} of results)
+      Object.defineProperty(hits,'filter',{value:()=>assert.fail('copied a per-leg hit array')});
+    return {results,report:finishPathGeometry(geometry,results)};
+  };
+  try{
+    const emitter=[-6,0,2],receiver=[6,0,2],scene=world.window({...request,sources:[emitter],listener:receiver});
+    const reflection=candidatePaths(scene).find(p=>centres(p)==='-3');
+    const bounce=preparePathGeometry(scene,emitter,receiver,reflection.surfaces);
+    const {results,report}=reportWithoutFiltering(bounce,bounce.vertices.slice(0,-1).map((a,i)=>({a,b:bounce.vertices[i+1]})));
+    assert.ok(results.every(q=>q.hits.some(hit=>hit.id===reflection.surfaces[0].id)));
+    assert.ok(results.some(q=>q.hits.some(hit=>hit.id!==reflection.surfaces[0].id)),'exercise the adjacent face at the finite edge');
+    assert.equal(report.status,'clear');
+    assert.deepEqual(report.hits,[]);
+    assert.deepEqual(report.points,[[0,-3,2]]);
+
+    const input=sceneInput('building-obstruction');
+    input.surfaces.push(patch('grazing',[0,0,1],[0,0,1],[1,0,0],[1,1]));
+    input.missingRegions.push({id:'gap',bounds:{min:[-2,-.5,0],max:[2,.5,2]},reason:'unobserved'});
+    const directScene=acousticScene(createTile(input),{}),a=[-5,0,1],b=[5,0,1];
+    const direct=reportWithoutFiltering(preparePathGeometry(directScene,a,b,[]),[{a,b}]);
+    assert.deepEqual(direct.results[0].ambiguous,['grazing']);
+    assert.deepEqual(direct.results[0].unknown,['gap']);
+    assert.equal(direct.report.status,'unknown');
+    assert.deepEqual(direct.report.hits.map(h=>h.id),['box-west','box-east']);
+  }finally{world.close();cache.close();}
+});
 
 test('opt-in fleet proposals retain direct and all three finite orders independently for each emitter',()=>{
   const cache=street(),world=new InstalledStaticWorld01(cache);

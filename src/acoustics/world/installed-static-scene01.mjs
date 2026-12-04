@@ -8,19 +8,37 @@ import path from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {Worker} from 'node:worker_threads';
 import {classifyStaticWorldResource,classifyPotentialCollisionResource01,collisionProjection} from './static-world-resource.mjs';
-import {loadCollisionResource,createCollisionResourceProfile01} from './collision-resource.mjs';
+import {loadCollisionResource,createCollisionResourceProfile01,collisionWorksetChunks01,collisionWorksetUnknowns01} from './collision-resource.mjs';
+import {planInstalledSourceAwareWorkset01,validateInstalledSourceAwareWorkset01} from './installed-source-aware-workset01.mjs';
 import {InstalledStaticComponents01} from './static-component-cache01.mjs';
 import {worldCoverageStates01} from './world-state-completion01.mjs';
 import {resolveInteriorCollisionPlacements01,interiorInstanceIdentities01} from './interior-placements-completion01.mjs';
 import {interiorObservationKey01,interiorWorksetAnchor01,exteriorWorksetAnchor01,exteriorTrafficWindow,surroundingInteriorHalfWidth01,matchInteriorInstance01,inverseInteriorTransform01,transformInteriorBounds01} from './interior-activation01.mjs';
-import {sha256,triangleNormal,queryChunkIds,queryUnknownRegions} from './collision-mesh.mjs';
-import {prepareBatchVisibility,adoptSourceBoundBatchVisibility,createTile,coordinateSpace,cross,dot,sub,inBox,onPatch,querySegment,preparedTileIndexTransfer01,adoptSourceBoundTileTransfer01,retimeInstalledStaticTile01,maximumInstalledUnknownRegions01} from '../research/local-geometry.mjs';
+import {sha256,triangleNormal} from './collision-mesh.mjs';
+import {prepareBatchVisibility,adoptSourceBoundBatchVisibility,createTile,createSourceAwareInstalledTile01,bindInstalledSegmentRenewal,coordinateSpace,cross,dot,sub,inBox,onPatch,querySegment,preparedTileIndexTransfer01,adoptSourceBoundTileTransfer01,retimeInstalledStaticTile01,maximumInstalledUnknownRegions01} from '../research/local-geometry.mjs';
 import {acousticScene,adoptSourceBoundAcousticScene01} from '../engine/contracts.mjs';
 import {prepareGpuGeometry01,adoptSourceBoundGpuGeometry01} from '../gpu/geometry.mjs';
 import {discoverInstalledReflectionTrains} from './installed-reflection-trains.mjs';
 import {byteDigest,canonical,digest,freeze,requireWorld,vector} from './contracts.mjs';
 const supportOwners=new WeakMap();
 const scenes=new WeakMap(),encodedScenes=new WeakMap(),triangleShapes01=new WeakMap(),hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x),touch=(a,b)=>a.min.every((v,i)=>v<=b.max[i]&&a.max[i]>=b.min[i]);
+function sourceAwarePanelFits01({center,u,normal,half},bounds){
+ if(half.some(value=>value>128))return false;
+ const v=cross(normal,u),extent=u.map((value,i)=>Math.abs(value)*half[0]+Math.abs(v[i])*half[1]);
+ return inBox(center.map((value,i)=>value-extent[i]),bounds)&&inBox(center.map((value,i)=>value+extent[i]),bounds);
+}
+function outsideBounds01(bounds,inside){
+ const remaining={min:[...bounds.min],max:[...bounds.max]},pieces=[];
+ for(let axis=0;axis<3;axis++)for(const side of ['min','max']){
+  const low=side==='min',value=inside[side][axis],opposite=low?'max':'min';
+  if(low?remaining.min[axis]>=value:remaining.max[axis]<=value)continue;
+  const piece={min:[...remaining.min],max:[...remaining.max]};
+  piece[opposite][axis]=value;
+  pieces.push(piece);
+  remaining[side][axis]=value;
+ }
+ return pieces;
+}
 function measured01(profile,key,operation){if(!profile)return operation();const began=performance.now();try{return operation();}finally{profile[key]+=performance.now()-began;}}
 function read01(file,profile){const bytes=measured01(profile,'fileReadMs',()=>fs.readFileSync(file));if(profile){profile.fileReadCalls++;profile.fileReadLogicalBytes+=bytes.length;}return bytes;}
 function hash01(bytes,profile){if(profile)profile.sha256Calls++;return measured01(profile,'sha256Ms',()=>sha256(bytes));}
@@ -310,7 +328,7 @@ export class InstalledStaticWorld01 {
  #clearQueryViews01(reason){for(const key of [...this.queryViews01.keys()])this.#dropQueryView01(key,reason,true,false);}
  cacheResidencyTimeline01(){return freeze({schema:1,historyLimit:cacheAuditLimits01.events,queryHistoryLimit:cacheAuditLimits01.queries,ownerHistoryLimit:cacheAuditLimits01.owners,retainedQueryHistory:this.cacheAuditQueries01.size,retainedOwnerHistory:this.cacheAuditOwners01.size,geometryLimits:{...queryViewLimits01,representation:'shared-packed-components-and-boxed-templates',queryDescriptorBytes:512,packedRecordBytes:96,packedBoundsBytes:48,boxedRecordAndTemplateBytes:4096},components:this.staticComponents01.timeline(),adaptivePasses:this.lastAdaptivePasses01??[],totals:{...this.cacheAuditTotals01},events:structuredClone(this.cacheAuditEvents01)});}
  #queryResource01(resource,box,limits){
-  const {index}=resource.resource,ids=queryChunkIds(index,box),analyticIds=resource.analyticIndex01?queryChunkIds(resource.analyticIndex01,box):[],unknownInputs=queryUnknownRegions(index,box),key=digest([resource.key,ids,analyticIds,unknownInputs,limits]),held=this.queryViews01.get(key),description={chunkSetId:digest(ids),analyticSetId:digest(analyticIds),unknownSetId:digest(unknownInputs),limitsId:digest(limits),radius:(box.max[0]-box.min[0])/2,selectedChunks:ids.length,nativeTriangleRecords:ids.reduce((n,id)=>n+index.chunks[id].count,0),analyticCandidates:analyticIds.length,unknownInputs:unknownInputs.length},audit=this.#queryAudit01(resource,key,description,!!held);
+  const {index}=resource.resource,ids=collisionWorksetChunks01(index,box),analyticIds=resource.analyticIndex01?collisionWorksetChunks01(resource.analyticIndex01,box):[],unknownInputs=collisionWorksetUnknowns01(index,box),key=digest([resource.key,ids,analyticIds,unknownInputs,limits]),held=this.queryViews01.get(key),description={chunkSetId:digest(ids),analyticSetId:digest(analyticIds),unknownSetId:digest(unknownInputs),limitsId:digest(limits),radius:Array.isArray(box)?Math.max(...box.map(b=>(b.max[0]-b.min[0])/2)):(box.max[0]-box.min[0])/2,selectedChunks:ids.length,nativeTriangleRecords:ids.reduce((n,id)=>n+index.chunks[id].count,0),analyticCandidates:analyticIds.length,unknownInputs:unknownInputs.length},audit=this.#queryAudit01(resource,key,description,!!held);
   let view;try{view=resource.resource.queryPrepared(box,{...limits,nativeBounds:resource.classification.cacheBounds,components:this.staticComponents01,owner:resource.key});}catch(error){if(!/query.*limit/.test(error.message)){this.staticComponents01.clearOwner(resource.key,'current-chunk-integrity-failed');this.resident.delete(resource.key);for(const [viewKey,view]of this.queryViews01)if(view.resourceKey===resource.key)this.#dropQueryView01(viewKey,'integrity-failure');}throw error;}
   // Query entries describe immutable component inputs; geometry is owned once
   // by the packed component cache, never duplicated for 32/16/8m views.
@@ -320,7 +338,16 @@ export class InstalledStaticWorld01 {
  }
  #startPreparationProfile01(){this.activeProfile01={candidateLookupMs:0,resourceLoadMs:0,resourceQueryMs:0,triangleSelectionMs:0,panelConstructionMs:0,tileValidationIndexMs:0,reflectionSelectionMs:0,acousticSceneMs:0,queryViewHits:0,queryViewMisses:0,queryViewEvictions:0,panelTemplateHits:0,panelTemplateMisses:0,clippedPanels:0,capacityProbePasses:0,materializedPasses:0,consumedPreparedSelection01:0};this.activeAdaptivePasses01=[];return {operations:{...this.operations01},components:this.staticComponents01.profile()};}
  #finishPreparationProfile01(began,before,attempts,activeSurfaces){const components=this.staticComponents01.profile(),profile=freeze({...this.activeProfile01,operations01:Object.fromEntries(Object.entries(this.operations01).map(([key,value])=>[key,value-before.operations[key]])),staticComponents01:components,staticComponentDelta01:Object.fromEntries(Object.entries(components).map(([key,value])=>[key,Math.max(0,value-before.components[key])])),totalMs:performance.now()-began,adaptiveAttempts:attempts,activeSurfaces});this.lastAdaptivePasses01=freeze([...this.activeAdaptivePasses01]);this.activeProfile01=null;return profile;}
- #selectionOptions01(options={}){let {listener,sources=[],radius=32,maximumSurfaces=2048,maximumResources=16,adaptiveRadius=true,surroundingWorkset01=false,localSurfaceTarget01,interiorActivation01,session,generation}=options;listener=vector(listener);sources=sources.map(vector);requireWorld(sources.length<=15&&Number.isFinite(radius)&&radius>=1&&radius<=32&&Number.isInteger(maximumSurfaces)&&maximumSurfaces>=1&&maximumSurfaces<=4096&&Number.isInteger(maximumResources)&&maximumResources>=1&&maximumResources<=16&&(localSurfaceTarget01===undefined||Number.isInteger(localSurfaceTarget01)&&localSurfaceTarget01>=64&&localSurfaceTarget01<=maximumSurfaces)&&typeof adaptiveRadius==='boolean','bounded installed static selection');const sourceDistance=Math.max(0,...sources.map(p=>Math.hypot(...sub(p,listener)))),minimumRadius=Math.min(radius,Math.max(Math.min(4,radius),sourceDistance));requireWorld(sources.every(p=>p.every((v,i)=>Math.abs(v-listener[i])<=128)),'source outside installed static active scene');const instance=matchInteriorInstance01(this.interiorIdentities01,interiorActivation01,{session,generation,catalogSHA256:this.catalogSHA256,epoch:this.requiredValidationEpochUtc01});
+ #selectionOptions01(options={}){let {listener,sources=[],radius=32,maximumSurfaces=2048,maximumResources=16,adaptiveRadius=true,surroundingWorkset01=false,localSurfaceTarget01,interiorActivation01,session,generation}=options;listener=vector(listener);sources=sources.map(vector);requireWorld(sources.length<=15&&Number.isFinite(radius)&&radius>=1&&radius<=32&&Number.isInteger(maximumSurfaces)&&maximumSurfaces>=1&&maximumSurfaces<=4096&&Number.isInteger(maximumResources)&&maximumResources>=1&&maximumResources<=16&&(localSurfaceTarget01===undefined||Number.isInteger(localSurfaceTarget01)&&localSurfaceTarget01>=64&&localSurfaceTarget01<=maximumSurfaces)&&typeof adaptiveRadius==='boolean','bounded installed static selection');
+ const sourceAware=options.sourceAwareWorkset01===true;
+ requireWorld(options.sourceAwareWorkset01===undefined||typeof options.sourceAwareWorkset01==='boolean','explicit source-aware scene selection');
+ if(sourceAware){
+  requireWorld(!interiorActivation01&&!options.engine?.higherOrderPaths?.length,'source-aware worksets require exterior discovery');
+  const regionPlan=planInstalledSourceAwareWorkset01({listener,sources,sourceLayout:options.sourceLayout,radius});
+  return {listener,sources,anchor:null,radius,maximumSurfaces,maximumResources,adaptiveRadius:false,
+   requestedRadius:radius,minimumRadius:radius,regionPlan};
+ }
+ const sourceDistance=Math.max(0,...sources.map(p=>Math.hypot(...sub(p,listener)))),minimumRadius=Math.min(radius,Math.max(Math.min(4,radius),sourceDistance));requireWorld(sources.every(p=>p.every((v,i)=>Math.abs(v-listener[i])<=128)),'source outside installed static active scene');const instance=matchInteriorInstance01(this.interiorIdentities01,interiorActivation01,{session,generation,catalogSHA256:this.catalogSHA256,epoch:this.requiredValidationEpochUtc01});
  const anchor=options.engine?.higherOrderPaths?.length?null:instance?
   interiorWorksetAnchor01(interiorActivation01,listener,sources,radius,surroundingWorkset01,!!localSurfaceTarget01):
   surroundingWorkset01&&!interiorActivation01?exteriorWorksetAnchor01(listener,sources,radius):null;
@@ -397,25 +424,29 @@ export class InstalledStaticWorld01 {
   const metadata=freeze({...scenes.get(scene),requestedRadius:selection.requestedRadius,activeRadius:radius,worksetAnchored01:selected.worksetAnchored01,interiorWorksetAnchored01:selected.worksetAnchored01&&!!selection.instance,surroundingWorkset01:selected.surrounding===true,surroundingSurfaces01:selected.nearBox?selected.surfaces.filter(p=>!inBox(p.center,selected.nearBox)).length:0,worksetLimited:radius<selection.requestedRadius,adaptiveAttempts:attempts,preparationMilliseconds:performance.now()-began});scenes.set(scene,metadata);this.last=metadata;this.lastWindowProfile01=this.#finishPreparationProfile01(began,before,attempts,scene.tile.surfaces.length);this.profileTotals01.windows++;return scene;
  }
  profile01(){const components=this.staticComponents01.profile();return freeze({...this.profileTotals01,operations01:{...this.operations01},cacheDiagnostics01:{...this.cacheAuditTotals01},staticComponents01:components,residentResources:this.resident.size,queryViews:this.queryViews01.size,queryViewBytes:this.queryViewBytes01,aggregateRetainedGeometryBytes:components.accountedBytes+this.queryViewBytes01,maximumQueryViews:queryViewLimits01.views,maximumQueryViewBytes:queryViewLimits01.bytes,lastWindow:this.lastWindowProfile01});}
- #selectWindow01({listener,sources,radius,requestedRadius,maximumSurfaces,maximumResources,instance,interiorKey,localSurfaceTarget01,surrounding=false,stableAnchor=false,capacityProbe=false,limitToLocalTarget=false}){
-  const began=performance.now(),lookupBegan=performance.now(),box={min:listener.map(v=>v-radius),max:listener.map(v=>v+radius)},region={min:listener.map(v=>v-128),max:listener.map(v=>v+128)};
+ #selectWindow01({listener,sources,radius,requestedRadius,maximumSurfaces,maximumResources,instance,interiorKey,localSurfaceTarget01,regionPlan,surrounding=false,stableAnchor=false,capacityProbe=false,limitToLocalTarget=false}){
+  const began=performance.now(),lookupBegan=performance.now(),local={min:listener.map(v=>v-radius),max:listener.map(v=>v+radius)};
+  const box=regionPlan?.box??local,region=regionPlan?.bounds??{min:listener.map(v=>v-128),max:listener.map(v=>v+128)};
+  const cells=regionPlan?.regions01.map(region=>region.bounds);
+  const touches=b=>cells?cells.some(cell=>touch(b,cell)):touch(b,box);
   const nearBox=surrounding?{min:listener.map(v=>v-Math.min(4,radius)),max:listener.map(v=>v+Math.min(4,radius))}:null;
-  const nearbyRows=windowRows01(this.rows,this.spatialIndex01,box);
-  const defaultExcluded=nearbyRows.filter(r=>r.bounds&&[1,2].includes(r.layer)&&touch(r.bounds,box));
-  const candidates=nearbyRows.filter(r=>r.bounds&&![1,2].includes(r.layer)&&touch(r.bounds,box));
+  const nearbyRows=cells?[...new Set(cells.flatMap(cell=>windowRows01(this.rows,this.spatialIndex01,cell)))]:windowRows01(this.rows,this.spatialIndex01,box);
+  const defaultExcluded=nearbyRows.filter(r=>r.bounds&&[1,2].includes(r.layer)&&touches(r.bounds));
+  const candidates=nearbyRows.filter(r=>r.bounds&&![1,2].includes(r.layer)&&touches(r.bounds));
   const interiors=instance?nearbyRows.flatMap(entry=>entry.interiorPlacements.filter(p=>p.id===instance&&touch(p.bounds,box))
    .map(placement=>({...entry,bounds:placement.bounds,placement}))):[];
   const eligible=[...interiors.filter(({row})=>sceneSource01(row)),...candidates.filter(({row})=>sceneSource01(row))];
-  if(localSurfaceTarget01){
+  if(regionPlan)eligible.sort((a,b)=>Number(touch(b.bounds,local))-Number(touch(a.bounds,local))||a.row.Id.localeCompare(b.row.Id));
+  else if(localSurfaceTarget01){
    const distance=b=>Math.hypot(...b.min.map((v,i)=>Math.max(v-listener[i],listener[i]-b.max[i],0)));
    eligible.sort((a,b)=>Number(!!b.placement)-Number(!!a.placement)||distance(a.bounds)-distance(b.bounds)||a.row.Id.localeCompare(b.row.Id));
   }
   const selected=eligible.slice(0,maximumResources),selectedInteriors=new Map(selected.filter(e=>e.placement).map(e=>[e.row,e.placement.id]));
   const triangles=[],unknown=[],possibleInteriorBounds=[...new Map(nearbyRows.flatMap(r=>r.interiorBounds)
-   .map(p=>p.bounds).filter(b=>touch(b,box)).map(b=>[digest(b),b])).values()];
+   .map(p=>p.bounds).filter(touches).map(b=>[digest(b),b])).values()];
   const unresolvedInteriorBounds=[...new Map(nearbyRows.flatMap(entry=>entry.interiorBounds
    .filter(p=>selectedInteriors.get(entry.row)!==p.id).map(p=>p.bounds))
-   .filter(b=>touch(b,box)).map(b=>[digest(b),b])).values()];
+   .filter(touches).map(b=>[digest(b),b])).values()];
   const regions=(bounds,reason)=>bounds.map(bounds=>({bounds,reason}));
   const missingBounds=[...regions(unresolvedInteriorBounds,'unresolved-interior-activation'),
    ...regions(interiors.filter(e=>!selected.includes(e)).map(e=>e.bounds),'interior-source-unprepared'),
@@ -427,7 +458,40 @@ export class InstalledStaticWorld01 {
   let geometryUnknown=0,successfulResources=0;
   const analytic={available:0,candidates:0,approximated:0,unknown:0,triangles:0,maximumErrorMetres:0,representation:'inscribed-affine-native-primitive-triangle-approximation',physicalMetreCalibration:'unverified-1-native-unit-per-metre-assumption'};
   this.activeProfile01.candidateLookupMs+=performance.now()-lookupBegan;
-  for(const {row,placement,bounds}of selected)try{const loadBegan=performance.now(),resource=this.#resource(row,placement);this.activeProfile01.resourceLoadMs+=performance.now()-loadBegan;const queryBegan=performance.now(),view=resource.query(placement?transformInteriorBounds01(box,placement.inverse):box,{maxChunks:16,maxTriangles:131072});this.activeProfile01.resourceQueryMs+=performance.now()-queryBegan;const selectionBegan=performance.now();successfulResources++;if(view.analytic){for(const key of ['available','candidates','approximated','unknown','triangles'])analytic[key]+=view.analytic[key]??0;analytic.maximumErrorMetres=Math.max(analytic.maximumErrorMetres,view.analytic.maximumErrorMetres??0);}geometryUnknown+=view.unknownRegions.length;missingBounds.push(...view.unknownRegions.map(r=>({bounds:placement?transformInteriorBounds01(r.bounds,placement.matrix):r.bounds,reason:'unsupported-'+r.family})));views.push({row,placement,view,bounds});this.activeProfile01.triangleSelectionMs+=performance.now()-selectionBegan;}catch(error){this.failures++;unknown.push(String(error.message).slice(0,160));missingBounds.push({bounds:bounds??null,reason:'resource-query-failed'});}
+  for(const {row,placement,bounds}of selected)try{
+   const loadBegan=performance.now(),resource=this.#resource(row,placement);
+   this.activeProfile01.resourceLoadMs+=performance.now()-loadBegan;
+   const queryBegan=performance.now(),limits={maxChunks:16,maxTriangles:131072};
+   let query=cells?cells.filter(cell=>touch(bounds,cell)):placement?transformInteriorBounds01(box,placement.inverse):box;
+   if(cells&&query.length>1&&query.includes(cells[0])){
+    // Inspect indexed counts before opening any chunk. If a shared resource
+    // cannot cover the corridor under its original cap, read the receiver
+    // selection once and retain exactly the withheld outside region.
+    const index=resource.resource.index,ids=collisionWorksetChunks01(index,query);
+    if(ids.length>limits.maxChunks||ids.reduce((total,id)=>total+index.chunks[id].count,0)>limits.maxTriangles){
+     query=[cells[0]];
+     missingBounds.push(...outsideBounds01(bounds,cells[0]).map(bounds=>({bounds,reason:'resource-corridor-capacity'})));
+    }
+   }
+   const view=resource.query(query,limits);
+   this.activeProfile01.resourceQueryMs+=performance.now()-queryBegan;
+   const selectionBegan=performance.now();
+   successfulResources++;
+   if(view.analytic){
+    for(const key of ['available','candidates','approximated','unknown','triangles'])analytic[key]+=view.analytic[key]??0;
+    analytic.maximumErrorMetres=Math.max(analytic.maximumErrorMetres,view.analytic.maximumErrorMetres??0);
+   }
+   geometryUnknown+=view.unknownRegions.length;
+   missingBounds.push(...view.unknownRegions.map(r=>({bounds:placement?transformInteriorBounds01(r.bounds,placement.matrix):r.bounds,reason:'unsupported-'+r.family})));
+   views.push({row,placement,view,bounds,query});
+   this.activeProfile01.triangleSelectionMs+=performance.now()-selectionBegan;
+  }catch(error){
+   this.failures++;unknown.push(String(error.message).slice(0,160));
+   missingBounds.push({bounds:bounds??null,reason:'resource-query-failed'});
+  }
+  const regionProof=regionPlan?.regions01.map(({id,bounds})=>({
+   regionId:id,resourceIds:views.filter(view=>view.query.includes(bounds)).map(view=>view.row.Id)
+  }));
   // Query inputs above have been verified for this request, including native
   // chunk bytes. Identical component identities and clip box produce the
   // same selection. Never reuse a failed query or its missing-region result.
@@ -452,11 +516,15 @@ export class InstalledStaticWorld01 {
   const panelBegan=performance.now();triangles.sort((a,b)=>(localSurfaceTarget01?Number(!!b.triangle)-Number(!!a.triangle):0)||
    (surrounding?Number(b.near)-Number(a.near):0)||a.distance-b.distance||a.resource.localeCompare(b.resource)||a.node-b.node||a.polygon-b.polygon);const surfaces=[],materials={},keys=new Set(),capsuleGroups=new Map();let omitted=0,witness=null,interiorSurfaces=0;
   const probeLimit=capacityProbe||limitToLocalTarget?(localSurfaceTarget01??maximumSurfaces):maximumSurfaces;
-  for(const {reference,resource,triangle:placed}of triangles){const triangle=placed??this.staticComponents01.triangle(reference,resource),id=triangleId01(resource,triangle),preparedPanel=panel(triangle,box,id,undefined,undefined,this.activeProfile01);if(!preparedPanel)continue;const {surface,key}=preparedPanel;if(keys.has(key))continue;keys.add(key);if(surfaces.length>=probeLimit){omitted++;if(capacityProbe){witness=probeLimit<maximumSurfaces?'dense-local-workset':'valid-unique-surface-overflow';break;}missingBounds.push({bounds:triangleShape01(triangle).bounds,reason:'surface-capacity'});continue;}surfaces.push(surface);if(placed)interiorSurfaces++;materials[id]={reflection:[.64,.49,.25],transmission:[0,0,0],basis:'authored-assumption',reference:'installed01-unmeasured-native-material'};
+  for(const {reference,resource,triangle:placed}of triangles){const triangle=placed??this.staticComponents01.triangle(reference,resource),id=triangleId01(resource,triangle),preparedPanel=panel(triangle,box,id,undefined,undefined,this.activeProfile01);if(!preparedPanel)continue;const {surface,key}=preparedPanel;if(keys.has(key))continue;keys.add(key);
+   if(regionPlan&&!sourceAwarePanelFits01(surface,region)){
+    omitted++;missingBounds.push({bounds:triangleShape01(triangle).bounds,reason:'source-aware-surface-extent'});continue;
+   }
+   if(surfaces.length>=probeLimit){omitted++;if(capacityProbe){witness=probeLimit<maximumSurfaces?'dense-local-workset':'valid-unique-surface-overflow';break;}missingBounds.push({bounds:triangleShape01(triangle).bounds,reason:'surface-capacity'});continue;}surfaces.push(surface);if(placed)interiorSurfaces++;materials[id]={reflection:[.64,.49,.25],transmission:[0,0,0],basis:'authored-assumption',reference:'installed01-unmeasured-native-material'};
    if(triangle.capsule)addCapsuleSupport(capsuleGroups,resource,triangle,id);
   }
   this.activeProfile01.panelConstructionMs+=performance.now()-panelBegan;const capacity=omitted>0||eligible.length>selected.length||unknown.some(s=>/query candidate limit/.test(s));if(capacityProbe&&capacity)this.activeProfile01.capacityProbePasses++;this.activeAdaptivePasses01.push({radius,selectedResources:selected.length,queriedTriangles:triangles.length,supportedSurfaces:surfaces.length,omittedSurfaces:omitted,omittedCountIsLowerBound:!!witness,capacity,witness:witness??(eligible.length>selected.length?'resource-capacity':unknown.some(s=>/query candidate limit/.test(s))?'query-candidate-limit':null),selectionMilliseconds:performance.now()-began});
-  const selection={reusableSupports:!!shapeKey,listener,sources,radius,requestedRadius,maximumSurfaces,box,nearBox,region,defaultExcluded,candidates,eligible,selected,interiorKey,interiorSurfaces,possibleInteriorBounds,unresolvedInteriorBounds,missingBounds,geometryUnknown,successfulResources,analytic,unknown,surrounding,surfaces,materials,omitted,trianglesQueried:triangles.length,capacity,capsuleObstructions:[...capsuleGroups.values()]};
+  const selection={reusableSupports:!!shapeKey,listener,sources,radius,requestedRadius,maximumSurfaces,box,nearBox,region,defaultExcluded,candidates,eligible,selected,interiorKey,interiorSurfaces,possibleInteriorBounds,unresolvedInteriorBounds,missingBounds,geometryUnknown,successfulResources,analytic,unknown,surrounding,surfaces,materials,omitted,trianglesQueried:triangles.length,capacity,capsuleObstructions:[...capsuleGroups.values()],...(regionPlan?{regionPlan,regionProof}:{})};
   if(shapeKey&&!unknown.length){
    // A rejected adaptive pass needs only its overflow witness. A focused
    // request may need both its narrow result and a bounded enclosing result.
@@ -471,12 +539,22 @@ export class InstalledStaticWorld01 {
   return selection;
  }
  #materializeWindow01(s,{session,generation,geometryTimeMs,durationMs,engine}){
-  const began=performance.now(),{listener,sources,radius,requestedRadius,region,box,candidates,eligible,selected,possibleInteriorBounds,unresolvedInteriorBounds,missingBounds,geometryUnknown,successfulResources,analytic,unknown,omitted,materials,defaultExcluded,interiorKey}=s,worldDigest=this.manifest.InputFingerprint,tileBegan=performance.now(),held=s.reusableSupports?this.#anchoredTiles01.get(s.surfaces):null,tile=held&&held.session===session&&held.version===generation?retimeInstalledStaticTile01(held,geometryTimeMs,geometryTimeMs+durationMs):createTile({schemaVersion:1,id:'installed01:'+worldDigest.slice(0,32),coordinateSpace,timeUnit:'monotonic-ms',bounds:region,listenerAnchor:listener,coverage:'partial',surfaces:s.surfaces.map(surface=>({...surface,observedAt:geometryTimeMs,validUntil:geometryTimeMs+durationMs})),missingRegions:unknownRegions01(missingBounds,box,s.nearBox),version:generation,createdAt:geometryTimeMs,validUntil:geometryTimeMs+durationMs,build:'installed-static-collision01',session,interior:selected.some(e=>e.placement)?'camera-proxy-bound-interior':'static-exterior-runtime-unverified',dynamicEpoch:generation},{maximumSurfaces:s.maximumSurfaces,maximumMissingRegions:maximumInstalledUnknownRegions01});if(s.reusableSupports&&(!held||held.session!==session||held.version!==generation))this.#anchoredTiles01.set(s.surfaces,tile);const surfaces=tile.surfaces;this.activeProfile01.tileValidationIndexMs+=performance.now()-tileBegan;const reflectionBegan=performance.now();
+  const create=s.regionPlan?createSourceAwareInstalledTile01:createTile;
+  const began=performance.now(),{listener,sources,radius,requestedRadius,region,box,candidates,eligible,selected,possibleInteriorBounds,unresolvedInteriorBounds,missingBounds,geometryUnknown,successfulResources,analytic,unknown,omitted,materials,defaultExcluded,interiorKey}=s,worldDigest=this.manifest.InputFingerprint,tileBegan=performance.now(),held=s.reusableSupports?this.#anchoredTiles01.get(s.surfaces):null,tile=held&&held.session===session&&held.version===generation?retimeInstalledStaticTile01(held,geometryTimeMs,geometryTimeMs+durationMs):create({schemaVersion:1,id:'installed01:'+worldDigest.slice(0,32),coordinateSpace,timeUnit:'monotonic-ms',bounds:region,listenerAnchor:listener,coverage:'partial',surfaces:s.surfaces.map(surface=>({...surface,observedAt:geometryTimeMs,validUntil:geometryTimeMs+durationMs})),missingRegions:unknownRegions01(missingBounds,box,s.nearBox),version:generation,createdAt:geometryTimeMs,validUntil:geometryTimeMs+durationMs,build:'installed-static-collision01',session,interior:selected.some(e=>e.placement)?'camera-proxy-bound-interior':'static-exterior-runtime-unverified',dynamicEpoch:generation},{maximumSurfaces:s.maximumSurfaces,maximumMissingRegions:maximumInstalledUnknownRegions01});if(s.reusableSupports&&(!held||held.session!==session||held.version!==generation))this.#anchoredTiles01.set(s.surfaces,tile);const surfaces=tile.surfaces;this.activeProfile01.tileValidationIndexMs+=performance.now()-tileBegan;const reflectionBegan=performance.now();
   const {ids:reflectionSurfaceIds,sequences,report:reflectionSearch01}=engine.installedReflectionTrains===true
     ? discoverInstalledReflectionTrains(tile,sources,s.pose??listener,materials,engine)
     : finiteReflectors01(tile,sources,s.pose??listener);
   this.activeProfile01.reflectionSelectionMs+=performance.now()-reflectionBegan;const sceneBegan=performance.now(),model={kind:'conditional-installed-static-model',mode:'installed-static-model',staticGeometryOnly:true,analyticGeometry:analytic,runtimeActivationVerified:false,installedWorldVerified:false,sourceCatalogueSHA256:this.catalogSHA256,reflectionSurfaceIds,...(sequences?{reflectionSequences:sequences}:{}),workset:{requestedRadius,activeRadius:radius,worksetLimited:radius<requestedRadius,maximumSurfaces:s.maximumSurfaces,outsideActiveWindow:'unknown-static-coverage',selectionBasis:s.surrounding?'bounded-near-first-with-surroundings; omitted-geometry-stays-unknown':'bounded-adaptive-local-capacity; omitted-geometry-stays-unknown'},collisionLayerSelection:{activeSoftwareModelLayers:[0],excludedSoftwareModelLayers:[1,2],actualGtaActivation:'unverified',basis:'CodeWalker-Space-default-CollisionLayers-true-false-false',source:'CodeWalker-485d56bec00262ed7fa472261cce7bbc6202b96e-Space.cs',nearbyExcludedResources:defaultExcluded.length,globallyUnqualifiedHigherLayerResources:this.globalStatus01.higherLayerResources},calibration:{originNative:[0,0,0],axes:[[1,0,0],[0,1,0],[0,0,1]],reference:'installed-static01-explicit-unit-assumption',basis:'declared-demonstration-scale',metresPerNativeUnit:1,physicalCalibration:'unverified',nativeSpace:'gta-native-units-unverified'},visibilityAssumption:'unobserved-space-assumed-clear',motionAssumption:'static-during-snapshot',evidence:selected.map(({row,placement})=>{const result=sceneSource01(row);return {resourceId:row.Id,indexSHA256:result.IndexSHA256,receiptSHA256:result.ReceiptSHA256,nativeCoordinateBasis:placement?'selected-YMAP-interior-transform':'layer-zero-exterior-cache-model-identity',runtimeActivation:'unverified',...(placement?{interiorInstanceId:placement.id,interiorKey}:{})};}),timing:'static-installation-model-not-live-observation',
    ...(engine.smallCapsuleObstruction===true&&s.capsuleObstructions.length?{capsuleObstructions:s.capsuleObstructions}:{})};
+  if(s.regionPlan){
+   const admittedRegions=s.regionPlan.regions01.filter((_,i)=>s.regionProof[i].resourceIds.length);
+   const admittedIds=new Set(admittedRegions.map(r=>r.id));
+   Object.assign(model.workset,{regions01:admittedRegions,
+    emitterScopes01:s.regionPlan.emitterScopes01.map(emitter=>({...emitter,regionIds:emitter.regionIds.filter(id=>admittedIds.has(id))})),
+    selectionBasis:'source-aware-indexed-cells',
+    regionEvidence01:s.regionProof.map((proof,i)=>({...proof,
+     unknownRegionIds:tile.missingRegions.filter(unknown=>touch(unknown.bounds,s.regionPlan.regions01[i].bounds)).map(unknown=>unknown.id)}))});
+  }
   const scene=acousticScene(tile,materials,{...engine,observationModel:model});this.activeProfile01.acousticSceneMs+=performance.now()-sceneBegan;this.activeProfile01.materializedPasses++;
   const currentValidationPending=candidates.filter(r=>r.row.Eligibility==='eligible-exterior'&&r.row.Result&&r.validationState==='awaiting-current-source-validation').length,geometryPending=candidates.filter(r=>r.row.Eligibility==='eligible-exterior'&&!r.row.Result).length,activationWithheld=candidates.filter(r=>r.row.Eligibility!=='eligible-exterior').length+unresolvedInteriorBounds.length,firstBlocker=surfaces.length?null:currentValidationPending?'local-current-validation-pending':geometryPending?'local-cache-unprepared':unknown.length?'local-cache-rejected':activationWithheld||defaultExcluded.length?'placement-or-activation-withheld':omitted||eligible.length>selected.length?'local-workset-capacity':successfulResources?'no-supported-surfaces-in-window':'no-catalogued-exterior-in-window',localReadiness={state:surfaces.length?'usable-conditional-static-scene':'waiting-or-empty',firstBlocker,currentValidationPending,geometryPending,activationWithheld,queryFailures:unknown.length,capacityOmissions:omitted+Math.max(0,eligible.length-selected.length),qualifiedResources:successfulResources,activeSurfaces:surfaces.length,runtimeActivationVerified:false},metadata=freeze({kind:'RichAudioInstalledStaticScene01',worldDigest,session,generation,geometryTimeMs,durationMs,sourceCatalogueSHA256:this.catalogSHA256,localReadiness,candidateResources:candidates.length,possibleInteriorInstanceBounds:possibleInteriorBounds.length,interiorGeometryActivation:selected.some(e=>e.placement)?'camera-proxy-matched-selected-instance; portals-unknown':'unobserved; metadata-bounds-remain-unknown-volumes',softwareModelExcludedHigherLayerResources:defaultExcluded.length,globallyUnqualifiedHigherLayerResources:this.globalStatus01.higherLayerResources,selectedResources:selected.length,successfulResources,unpreparedResources:candidates.length-eligible.length,omittedResources:Math.max(0,eligible.length-selected.length),trianglesQueried:s.trianglesQueried,activeSurfaces:surfaces.length,interiorSurfaceCount01:s.interiorSurfaces,reflectionCandidates:model.reflectionSurfaceIds.length,reflectionSearch01,missingRegions:tile.missingRegions.length,unpreparedExterior01:candidates.filter(e=>!sceneSource01(e.row)).slice(0,16).map(e=>({resourceId:e.row.Id,archive:e.row.PhysicalArchive??null,validation:e.validationState})),uncertaintyByReason01:tile.missingRegions.reduce((counts,r)=>(counts[r.reason]=(counts[r.reason]??0)+1,counts),{}),omissionEnvelopePaddingNativeUnits:.001,omittedSurfaces:omitted,unsupportedPrimitiveRegions:geometryUnknown,analyticGeometry:analytic,failures:unknown,preparationMilliseconds:performance.now()-began,coordinateBasis:'explicit1-native-unit-per-metre; physical-calibration-unverified',materialBasis:'uniform-authored-passive-assumption; native-material-identifiers-retained',coverage:'partial',installedWorldVerified:false,genuineResourceVerified:successfulResources>0,runtimeActivationVerified:false,pcmQueueFramesAdded:0});scenes.set(scene,metadata);return scene;
  }
@@ -492,6 +570,22 @@ export function sharesInstalledStaticSupports(first, second) {
 }
 export const isInstalledStaticScene01=scene=>scenes.has(scene);
 export function installedStaticSceneMetadata01(scene){requireWorld(scenes.has(scene),'branded installed static scene');return scenes.get(scene);}
+// A consumer may withhold expired emitter scopes without authoring geometry.
+// In the restricted view, the original tile and its prepared support remain
+// shared, but only the retained regions can establish coverage of a path.
+export function restrictInstalledSourceScopes01(scene,current){
+ const metadata=installedStaticSceneMetadata01(scene),model=scene.observationModel,workset=model.workset;
+ if(!workset?.emitterScopes01)return scene;
+ const emitterScopes01=workset.emitterScopes01.filter(current);
+ if(emitterScopes01.length===workset.emitterScopes01.length)return scene;
+ const regionIds=new Set(emitterScopes01.flatMap(scope=>scope.regionIds));
+ const regions01=workset.regions01.filter(region=>region.kind==='receiver'||regionIds.has(region.id));
+ const retainedIds=new Set(regions01.map(region=>region.id));
+ const regionEvidence01=workset.regionEvidence01.filter(row=>retainedIds.has(row.regionId));
+ const result=Object.freeze({...scene,observationModel:Object.freeze({...model,
+  workset:Object.freeze({...workset,emitterScopes01:Object.freeze(emitterScopes01),regions01:Object.freeze(regions01),regionEvidence01:Object.freeze(regionEvidence01)})})});
+ adoptSourceBoundAcousticScene01(result);scenes.set(result,metadata);return result;
+}
 const encodedSupports=new WeakMap();
 function canonicalRecord(record,overrides) {
  return '{'+Object.keys(record).sort().map(key=>JSON.stringify(key)+':'+(overrides[key]??canonical(record[key]))).join(',')+'}';
@@ -531,16 +625,19 @@ export function encodeInstalledStaticScene01(scene){
 // This validates a result from the source-bound trusted preparation worker. A
 // packet checksum provides transport integrity; it does not grant arbitrary
 // caller geometry independent authority or attest live resource activation.
-function validateInstalledPacket01(packet,{catalogSHA256,session,generation,geometryTimeMs,durationMs,interiorActivation01}={},verifyIntegrity=true){
+function validateInstalledPacket01(packet,expected={},verifyIntegrity=true){
+ const {catalogSHA256,session,generation,geometryTimeMs,durationMs,interiorActivation01}=expected;
  requireWorld(hex(catalogSHA256)&&/^[a-f0-9]{32}$/.test(session)&&Number.isSafeInteger(generation)&&generation>0&&Number.isFinite(geometryTimeMs)&&geometryTimeMs>=0&&Number.isFinite(durationMs)&&durationMs>0&&durationMs<=60000,'independently retained installed preparation request');
  requireWorld(packet?.schema===1&&packet.kind==='RichAudioInstalledStaticSceneTransport01'&&hex(packet.packetDigest)&&(encodedScenes.get(packet)?.wireBytes??Buffer.byteLength(JSON.stringify(packet)))<=16777216,'bounded installed static worker packet');const {packetDigest,...body}=packet;if(verifyIntegrity)requireWorld(digest(body)===packetDigest,'installed static transport integrity');const {tile,metadata,model}=packet;
  requireWorld(metadata?.kind==='RichAudioInstalledStaticScene01'&&metadata.sourceCatalogueSHA256===catalogSHA256&&metadata.session===session&&metadata.generation===generation&&metadata.geometryTimeMs===geometryTimeMs&&metadata.durationMs===durationMs&&metadata.coverage==='partial'&&metadata.installedWorldVerified===false&&metadata.runtimeActivationVerified===false&&metadata.pcmQueueFramesAdded===0&&hex(metadata.worldDigest),'installed static worker result matches request');
  requireWorld(tile?.session===session&&tile.version===generation&&tile.dynamicEpoch===generation&&tile.createdAt===geometryTimeMs&&tile.validUntil===geometryTimeMs+durationMs&&tile.coverage==='partial'&&tile.id==='installed01:'+metadata.worldDigest.slice(0,32)&&Array.isArray(tile.surfaces)&&tile.surfaces.length===metadata.activeSurfaces&&tile.surfaces.length<=4096&&tile.surfaces.every(s=>s.provenance?.kind==='derived'&&['installed-static-collision01','installed-analytic-approximation01'].includes(s.provenance.reference)&&s.id.startsWith('installed01:')),'installed static finite geometry and horizon binding');
  requireWorld(model?.kind==='conditional-installed-static-model'&&model.mode==='installed-static-model'&&model.sourceCatalogueSHA256===catalogSHA256&&model.installedWorldVerified===false&&model.runtimeActivationVerified===false&&model.staticGeometryOnly===true&&model.calibration?.metresPerNativeUnit===1&&model.calibration.physicalCalibration==='unverified'&&model.timing==='static-installation-model-not-live-observation'&&Number.isFinite(model.workset?.requestedRadius)&&model.workset.requestedRadius>=1&&model.workset.requestedRadius<=32&&Number.isFinite(model.workset.activeRadius)&&model.workset.activeRadius>=1&&model.workset.activeRadius<=model.workset.requestedRadius&&model.workset.outsideActiveWindow==='unknown-static-coverage'&&model.collisionLayerSelection?.actualGtaActivation==='unverified'&&JSON.stringify(model.collisionLayerSelection.activeSoftwareModelLayers)==='[0]'&&JSON.stringify(model.collisionLayerSelection.excludedSoftwareModelLayers)==='[1,2]'&&Array.isArray(model.reflectionSurfaceIds)&&model.reflectionSurfaceIds.length<=16&&new Set(model.reflectionSurfaceIds).size===model.reflectionSurfaceIds.length&&model.reflectionSurfaceIds.every(id=>tile.surfaces.some(s=>s.id===id))&&Array.isArray(model.evidence)&&model.evidence.length<=16&&model.evidence.every(e=>hex(e.indexSHA256)&&hex(e.receiptSHA256)&&e.runtimeActivation==='unverified'&&(e.interiorInstanceId===undefined?e.interiorKey===undefined:typeof e.interiorInstanceId==='string'&&hex(e.interiorKey)&&e.interiorKey===interiorObservationKey01(interiorActivation01)))&&Object.values(packet.materials).every(m=>m.basis==='authored-assumption'),'installed model cannot become observation or measured-material authority');
+ validateInstalledSourceAwareWorkset01(model.workset,expected,tile,model.evidence);
  return {tile,metadata,model};
 }
 export function decodeInstalledStaticScene01(packet,expected={}){
- const {tile,metadata,model}=validateInstalledPacket01(packet,expected),scene=acousticScene(createTile(tile,{maximumSurfaces:Math.max(128,tile.surfaces.length),maximumMissingRegions:maximumInstalledUnknownRegions01}),packet.materials,{...packet.engine,observationModel:model});scenes.set(scene,freeze(structuredClone(metadata)));return scene;
+ const {tile,metadata,model}=validateInstalledPacket01(packet,expected),create=expected.sourceAwareWorkset01?createSourceAwareInstalledTile01:createTile;
+ const scene=acousticScene(create(tile,{maximumSurfaces:Math.max(128,tile.surfaces.length),maximumMissingRegions:maximumInstalledUnknownRegions01}),packet.materials,{...packet.engine,observationModel:model});scenes.set(scene,freeze(structuredClone(metadata)));return scene;
 }
 
 // The exact immutable packet emitted by the installed factory retains its full
@@ -567,7 +664,7 @@ export function bindInstalledStaticSceneWorker01(worker,{session}={}){
  };
  return {retainedSupportRequest(){return retained?.requestId??null;},
   retainedTransfer(request,motion,poseKey){
-   if(!retained||!request.sourceLayoutKey)return null;
+   if(!retained||!request.sourceLayoutKey||request.sourceAwareWorkset01)return null;
    const window=exteriorTrafficWindow(request);
    if(!window||retained.shape!==JSON.stringify([window,request.generation,request.radius,request.maximumSurfaces,
      request.localSurfaceTarget01,request.adaptiveRadius]))return null;
@@ -589,7 +686,7 @@ export function bindInstalledStaticSceneWorker01(worker,{session}={}){
  },adopt(message,expected={}){
   const {catalogSHA256,generation,geometryTimeMs,durationMs,requestId,bindingEpoch}=expected;
   claim(message,{catalogSHA256,generation,geometryTimeMs,durationMs,requestId,bindingEpoch});
-  let prepared=message.preparedScene;
+  let prepared=message.preparedScene,previousTile=null;
   if(prepared?.supportReference) {
    const base=retained,reference=prepared.supportReference,current=prepared.scene?.tile;
    requireWorld(base && reference.requestId===base.requestId && reference.packetDigest===base.packetDigest &&
@@ -599,7 +696,8 @@ export function bindInstalledStaticSceneWorker01(worker,{session}={}){
     prepared.metadata?.activeSurfaces===base.scene.tile.surfaces.length && Array.isArray(current.surfaces) &&
     current.surfaces.length===0 && prepared.gpuGeometry===null && prepared.tileIndex===null && prepared.batchVisibility===null &&
     Object.keys(prepared.scene.materials).length===0,'matching retained installed supports');
-   const surfaces=Object.freeze(base.scene.tile.surfaces.map(face=>Object.freeze({...face,observedAt:current.createdAt,validUntil:current.validUntil})));
+   previousTile=base.scene.tile;
+   const surfaces=Object.freeze(previousTile.surfaces.map(face=>Object.freeze({...face,observedAt:current.createdAt,validUntil:current.validUntil})));
    prepared={...prepared,scene:{...prepared.scene,tile:{...current,surfaces},materials:base.scene.materials},
     tileIndex:{...base.tileIndex,observationKey:current.observationKey},
     gpuGeometry:{...base.gpuGeometry,observationKey:current.observationKey}};
@@ -608,9 +706,11 @@ export function bindInstalledStaticSceneWorker01(worker,{session}={}){
   requireWorld(prepared?.schema===1&&prepared.kind==='RichAudioFullyValidatedInstalledScene01'&&prepared.validation==='full-installed-static-decoder01'&&hex(prepared.packetDigest)&&prepared.packetDigest===message.packetDigest,'complete worker-installed-scene proof');
   requireWorld(metadata?.kind==='RichAudioInstalledStaticScene01'&&metadata.sourceCatalogueSHA256===catalogSHA256&&metadata.session===session&&metadata.generation===generation&&metadata.geometryTimeMs===geometryTimeMs&&metadata.durationMs===durationMs&&metadata.coverage==='partial'&&metadata.installedWorldVerified===false&&metadata.runtimeActivationVerified===false&&metadata.pcmQueueFramesAdded===0&&hex(metadata.worldDigest),'source-bound prepared scene request identity');
   requireWorld(tile?.session===session&&tile.version===generation&&tile.dynamicEpoch===generation&&tile.createdAt===geometryTimeMs&&tile.validUntil===geometryTimeMs+durationMs&&tile.coverage==='partial'&&tile.id==='installed01:'+metadata.worldDigest.slice(0,32)&&Array.isArray(tile.surfaces)&&tile.surfaces.length===metadata.activeSurfaces&&tile.surfaces.length<=4096&&hex(tile.observationKey)&&scene.geometryKey===tile.observationKey&&scene.observationModel?.sourceCatalogueSHA256===catalogSHA256&&scene.observationModel.installedWorldVerified===false&&scene.observationModel.runtimeActivationVerified===false,'source-bound prepared finite scene header');
+  validateInstalledSourceAwareWorkset01(scene.observationModel.workset,expected,tile,scene.observationModel.evidence);
   freezeTransferred01(scene);freezeTransferred01(prepared.tileIndex);freezeTransferred01(metadata);adoptSourceBoundTileTransfer01(tile,prepared.tileIndex);
   if(prepared.batchVisibility)adoptSourceBoundBatchVisibility(tile,prepared.batchVisibility);
   adoptSourceBoundGpuGeometry01(tile,prepared.gpuGeometry);adoptSourceBoundAcousticScene01(scene);scenes.set(scene,metadata);
+  if(previousTile)bindInstalledSegmentRenewal(previousTile,tile);
   if(!prepared.supportReference){
    retained=message.workerProfile01?.transfer?.packedFaces===tile.surfaces.length && tile.surfaces.length>=512
     ? {requestId,packetDigest:prepared.packetDigest,shape:JSON.stringify([exteriorTrafficWindow(expected),generation,expected.radius,expected.maximumSurfaces,
