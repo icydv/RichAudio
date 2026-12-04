@@ -15,4 +15,4 @@ Pinned notice sources:
 - SharpDX: `8e5df9f17b1d328c595a9df5851dbb2537b55621/License.txt`.
 - FbxWriter: `a4e33d55c9fe0847dd31628aa22579ea2c3fbf5b/GPL.LICENSE` and `LGPL.LICENSE`.
 
-Build with `pwsh -NoProfile -File tools/Build-CodeWalkerProvider08.ps1 -OutputRoot .local/fresh-provider-build08`. Package with `pwsh -NoProfile -File tools/Package-CodeWalkerProvider08.ps1 -OutputRoot build/fresh-provider-package08`. Packaging is a local build operation and does not install, launch GTA or authorise resource access.
+The original standalone provider build and packaging scripts are in the [development branch](https://github.com/icydv/RichAudio/tree/development/traffic-playback/tools). The current SHVDNE source build takes its supported parser from a local dependency workspace. See [pre-alpha development](../../docs/PRE_ALPHA_DEVELOPMENT.md).

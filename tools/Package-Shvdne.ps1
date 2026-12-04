@@ -227,7 +227,7 @@ RichAudio MIGRATION-SHVDNE-01 offline candidate. NOT APPROVED FOR INSTALLATION.
 Prepared layout: scripts/RichAudio.Shvdne.dll and scripts/RichAudio/.
 integration.json is disabled; host and memory telemetry remain disabled.
 The separate profile probe, SHVDNE, Script Hook V, ASI loader, RPH, and third-party
-game binaries are not bundled. See docs/MIGRATION_SHVDNE01_SMOKE.md in the source.
+game binaries are not bundled. See docs/PRE_ALPHA_DEVELOPMENT.md in the source.
 If privateRetainedAssets is true this folder contains private retained audio
 and must not be published. Exact game identity is in payload/playable.json.
 Runtime resolves local payload paths after a separately approved installation.
