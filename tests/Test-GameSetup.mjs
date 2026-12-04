@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 const sha = body => createHash('sha256').update(body).digest('hex');
 const {runGameSetup} = await import('../src/acoustics/setup/game-setup.mjs').catch(() => ({}));
 
 function sample(t) {
-  const root = fs.mkdtempSync(path.resolve(import.meta.dirname, '../.local/setup-test-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'richaudio-setup-')));
   t.after(() => fs.rmSync(root, {recursive:true,force:true}));
   const configFile = path.join(root, 'config.json'), store = path.join(root, 'store');
   const config = {schema:1, artifacts:[
