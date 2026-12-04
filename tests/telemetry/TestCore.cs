@@ -156,11 +156,42 @@ namespace RichAudio.Tests
             File.WriteAllText(Path.Combine(dir,"truncated.jsonl"),JsonLines.Serialize(records[0])+"\n{invalid\n");var corrupt=Program.Analyze(Path.Combine(dir,"truncated.jsonl"));Check(!corrupt.Complete&&corrupt.InvalidLines==1,"Truncation/corruption reported as incomplete, not a passing capture");
             File.WriteAllText(Path.Combine(dir,"unknown.jsonl"),JsonLines.Serialize(new CaptureRecord{SchemaVersion=99}));Check(Program.Analyze(Path.Combine(dir,"unknown.jsonl")).UnknownSchemas==1,"Unknown schema rejected explicitly");
             File.WriteAllText(Path.Combine(dir,"duplicate.jsonl"),JsonLines.Serialize(records[0])+"\n"+JsonLines.Serialize(records[0])+"\n"+JsonLines.Serialize(footer));Check(!Program.Analyze(Path.Combine(dir,"duplicate.jsonl")).Complete,"Duplicate sequence does not yield a complete valid capture");
-            string pacedPath=Path.Combine(dir,"paced.jsonl");var paced=new AsyncRecorder(pacedPath,64);var clock=Stopwatch.StartNew();var cadence=new DeadlineScheduler(20,0);int pacedSamples=0;
-            var pacedTracker=new Tracker("paced-mock");var pacedSource=new MockSource{Count=32};paced.TryRecord(new CaptureRecord{Kind="session_start",SessionId="paced-mock",Source="AUTHORED MOCK; NOT GTA"});
-            while(clock.Elapsed.TotalSeconds<2){double now=clock.Elapsed.TotalSeconds;if(cadence.TryTake(now)){var record=pacedTracker.Process(pacedSource.Read(now));record.ScheduleDelayMs=cadence.DelayMs;record.MissedDeadlines=cadence.Missed;paced.TryRecord(record);pacedSamples++;}Thread.Sleep(1);}
-            var pacedFooter=pacedTracker.Stop(clock.Elapsed.TotalSeconds,"paced mock end");pacedFooter.Kind="session_end";paced.Complete(pacedFooter);Check(paced.Wait(5000)&&paced.Error==null&&pacedSamples>=38&&pacedSamples<=40,"Two-second 32-source wall-clock paced mock logger shuts down cleanly");
-            Check(paced.Dropped==0&&Program.Analyze(pacedPath).Complete,"Paced 32-source JSONL drains without queue loss");pacedFrames=pacedSamples;pacedMissed=cadence.Missed;pacedDropped=paced.Dropped;pacedWallMs=clock.Elapsed.TotalMilliseconds;
+            const int pacedFrequency = 20;
+            const int pacedDurationSeconds = 2;
+            const int expectedPacedSamples = pacedFrequency * pacedDurationSeconds;
+            var wallClock = Stopwatch.StartNew();
+            string pacedPath = Path.Combine(dir, "paced.jsonl");
+            var paced = new AsyncRecorder(pacedPath, 64);
+            var cadence = new DeadlineScheduler(pacedFrequency, 0);
+            var pacedTracker = new Tracker("paced-mock");
+            var pacedSource = new MockSource { Count = 32 };
+            paced.TryRecord(new CaptureRecord { Kind = "session_start", SessionId = "paced-mock", Source = "AUTHORED MOCK; NOT GTA" });
+
+            // Drive the sample timestamps with a synthetic clock so host delays do not change the recorder workload.
+            for (int i = 0; i < expectedPacedSamples; i++)
+            {
+                double now = i / (double)pacedFrequency;
+                if (!cadence.TryTake(now)) continue;
+                var record = pacedTracker.Process(pacedSource.Read(now));
+                record.ScheduleDelayMs = cadence.DelayMs;
+                record.MissedDeadlines = cadence.Missed;
+                paced.TryRecord(record);
+            }
+
+            var pacedFooter = pacedTracker.Stop(pacedDurationSeconds, "paced mock end");
+            pacedFooter.Kind = "session_end";
+            paced.Complete(pacedFooter);
+            Check(paced.Wait(5000), "32-source mock writer finishes within its shutdown timeout");
+            if (paced.Error != null) Console.Error.WriteLine(paced.Error);
+            Check(paced.Error == null, "32-source mock writer shuts down without errors");
+            var pacedReport = Program.Analyze(pacedPath);
+            Check(paced.Dropped == 0 && pacedReport.Complete && pacedReport.Samples == expectedPacedSamples,
+                "32-source mock JSONL contains all 40 samples and a complete session without queue loss");
+            pacedFrames = pacedReport.Samples;
+            pacedMissed = cadence.Missed;
+            pacedDropped = paced.Dropped;
+            // Measure actual fixture execution time separately from the synthetic capture timestamps.
+            pacedWallMs = wallClock.Elapsed.TotalMilliseconds;
         }
         private static Bench Benchmark(int sources,int frames,bool serialize) {
             var mock=new MockSource{Count=sources};var tracker=new Tracker("benchmark");for(int i=0;i<100;i++)tracker.Process(mock.Read(i*0.05));

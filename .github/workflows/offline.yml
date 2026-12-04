@@ -24,3 +24,9 @@ jobs:
       - name: Build core and run offline fixtures, evidence and documentation checks
         shell: pwsh
         run: ./tools/Test-Offline.ps1
+      - name: Check pre-alpha setup, propagation and audio ring
+        shell: pwsh
+        run: |
+          node --test --test-concurrency=1 tests/Test-AuthoredFiniteEdge01.mjs tests/Test-InFlightVehiclePropagation.mjs tests/Test-VehicleLongFlight.mjs tests/Test-VehiclePropagation.mjs tests/Test-VehiclePipeline.mjs tests/Test-IndexedWorldGeometry01.mjs tests/Test-InstalledReflectionTrains.mjs tests/Test-InstalledSceneChunks.mjs tests/Test-EffectiveArchiveProfile.mjs tests/Test-EffectiveAudioSelection.mjs tests/Test-GameSetup.mjs tests/Test-GameSetupAudioPolicy.mjs tests/Test-GameSetupDiscovery.mjs tests/Test-StockNativeRates.mjs tests/Test-PublicReplayBoundary.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/Test-Gameplay.ps1 -RingOnly

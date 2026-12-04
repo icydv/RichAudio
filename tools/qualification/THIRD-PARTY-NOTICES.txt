@@ -1,0 +1,11 @@
+RichAudio qualification build for local review.
+
+Node.js v24.19.0 Windows x64 is included under its upstream licence and
+third-party notices. See scripts/RichAudio/payload/runtime/NODE-LICENSE.txt.
+Binary source: https://nodejs.org/dist/v24.19.0/win-x64/node.exe
+
+The separately installed Script Hook V and ScriptHookVDotNetEnhanced
+prerequisites retain their own licences and credits.
+
+RichAudio is an independent fan project for GTA V Enhanced. This package
+contains original RichAudio code and the identified third-party runtime.
