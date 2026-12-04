@@ -1,11 +1,16 @@
 // Causal adaptation around the unchanged A06 finite-path solver. No future trajectory input.
 import { bounds, copyRadiationByBand, requireValue, validated } from "../engine/contracts.mjs";
 import { vector, unit, length, dot } from "../research/local-geometry.mjs";
-import { candidatePaths, prepareReceiver, finishPath, pathSegments,
+import { candidatePaths, prepareReceiver, finishPath, pathSegments, tileValidUntil,
   roadScatterLimit, roadScatterFromReflection, roadScatterLaterFromReflection, roadScatterEarlyBands, roadScatterSupport } from "../engine/paths.mjs";
-import {fleetReflectionSelector} from '../engine/fleet-reflections.mjs';
+import {boundedReflectionProposals,fleetReflectionSelector} from '../engine/fleet-reflections.mjs';
+import {authoredCoveredRoadPrefix01,coveredRoadInterpolationDelayFrames01} from '../engine/authored-covered-road01.mjs';
 import { BinauralOutput, headArrivalDirection } from './binaural-output.mjs';
+import {createFiniteEdgeHistory01,writeFiniteEdgeHistory01,prepareFiniteEdgeMix01,stepFiniteEdgeMix01,
+  beginFiniteEdgeBlock01,finishFiniteEdgeBlock01} from './finite-edge-mix01.mjs';
 const FS = 48000;
+const inFlightBlockFrames=512;
+const maximumEndedEmitters=4;
 export const streamingHistoryPadding = .5;
 const largestHistorySeconds = bounds.delay + streamingHistoryPadding;
 const observationRateLimit = 240;
@@ -62,10 +67,13 @@ function state(s) {
   };
 }
 export class CausalSimulation {
+  #preparedSceneCandidates01=new WeakMap();
   #listenerKeys=[];
   #sourceKeys=new Map();
+  #endedEmissions=new Map();
   #rankedCandidates=null;
   #rankedSelector=null;
+  #boundedCandidates=null;
   reflectionPolicy='full';
   setReflectionPolicy(policy){
     requireValue(['full','fleet-ranked-reflections'].includes(policy),'installed reflection policy');
@@ -128,9 +136,20 @@ export class CausalSimulation {
       prunedPaths: 0,
       maximumAgeSeconds: 0,
       sceneReplacements: 0,
+      inFlightActive: 0,
     };
   }
-  replaceScene(scene, { preserveIdenticalReflectors = false } = {}) {
+  prepareInstalledSceneCandidates01(scene) {
+    requireValue(validated.scene(scene)&&scene.observationModel?.kind==='conditional-installed-static-model',
+      'validated installed scene candidate preparation');
+    const settings={...this.processingSettings};
+    const candidates=candidatePaths(scene,{maxReflectors:settings.maxReflectors??scene.config.maxReflectors});
+    const bounded=this.#boundedForScene01(scene,candidates,settings);
+    const capability=Object.freeze({candidateCount:candidates.length});
+    this.#preparedSceneCandidates01.set(capability,{scene,settings,candidates,bounded});
+    return capability;
+  }
+  replaceScene(scene, { preserveIdenticalReflectors = false, preparedCandidates01 = null } = {}) {
     requireValue(scene === null || validated.scene(scene), 'validated replacement scene');
     requireValue(!scene || this.historySeconds>=scene.config.maxDelay+.1,'replacement delay exceeds retained history');
     requireValue(typeof preserveIdenticalReflectors === 'boolean', 'explicit coverage-only preservation option');
@@ -143,7 +162,12 @@ export class CausalSimulation {
         JSON.stringify(this.scene.config)===JSON.stringify(scene.config)&&this.scene.coordinateSpace===scene.coordinateSpace,
         'coverage-only preservation requires exactly identical complete finite reflectors, materials and propagation settings');
     }
+    // Equal tile geometry and times can carry different coverage regions.
+    // Reuse only the same already-validated coverage object.
+    const prepared=this.#preparedSceneCandidates01.get(preparedCandidates01);
+    if(prepared)this.#preparedSceneCandidates01.delete(preparedCandidates01);
     if (scene?.geometryKey === this.scene?.geometryKey &&
+      scene?.observationModel?.workset?.regions01 === this.scene?.observationModel?.workset?.regions01 &&
       !!scene?.config.lateFacadeScatter === !!this.scene?.config.lateFacadeScatter &&
       !!scene?.config.smallCapsuleObstruction === !!this.scene?.config.smallCapsuleObstruction) return;
     const stableInstalledWorld=this.scene?.observationModel?.kind==='conditional-installed-static-model'&&
@@ -151,22 +175,41 @@ export class CausalSimulation {
       this.scene.observationModel.sourceCatalogueSHA256===scene.observationModel.sourceCatalogueSHA256&&
       this.scene.tile.id===scene.tile.id;
     this.scene = scene;
-    this.candidates = scene ? candidatePaths(scene,this.processingSettings?{maxReflectors:this.processingSettings.maxReflectors}:{}) : [];
+    this.authoredFiniteEdge01?.prepareScene(scene);
+    const coveredRoadCandidates=this.authoredCoveredRoad01?.prepareScene(scene);
+    this.clearEndedEmissions();
+    const settings=this.processingSettings;
+    const preparedCandidateUsed=!!prepared&&prepared.scene===scene&&
+      prepared.settings.maxReflectors===settings?.maxReflectors&&prepared.settings.pathBudget===settings?.pathBudget&&
+      prepared.settings.earlyReflections===settings?.earlyReflections&&prepared.settings.boundedProposals===settings?.boundedProposals;
+    this.candidates = preparedCandidateUsed?prepared.candidates:
+      scene ? candidatePaths(scene,settings?{maxReflectors:settings.maxReflectors}:{}) : [];
+    this.#boundedCandidates=preparedCandidateUsed?prepared.bounded:this.#boundedForScene01(scene,this.candidates,settings);
     this.geometryEpoch++;
     // A geometry replacement changes reflector identity, not the existing
     // direct arrival history. Preserve its retarded-time rate/smoothing.
-    if(!preserveIdenticalReflectors){const candidates=stableInstalledWorld?new Set(this.candidates.map(c=>c.continuityId??c.id)):null;
+    if(!preserveIdenticalReflectors){const candidates=stableInstalledWorld?new Set((coveredRoadCandidates?.length?[...this.candidates,...coveredRoadCandidates]:this.candidates)
+        .map(c=>c.continuityId??c.id)):null;
       for(const [id,value] of this.previous)if(!id.includes(':direct:g')&&(!candidates||!candidates.has(value.candidateId)))this.previous.delete(id);}
     this.stats.sceneReplacements++;
+    return preparedCandidateUsed;
   }
-  setProcessingSettings({pathBudget,maxReflectors,earlyReflections=true}) {
+  setProcessingSettings({pathBudget,maxReflectors,earlyReflections=true,boundedProposals=false}) {
     requireValue(Number.isInteger(pathBudget)&&pathBudget>=1&&pathBudget<=64&&
-      Number.isInteger(maxReflectors)&&maxReflectors>=1&&maxReflectors<=16&&typeof earlyReflections==='boolean','bounded acoustic processing settings');
+      Number.isInteger(maxReflectors)&&maxReflectors>=1&&maxReflectors<=16&&typeof earlyReflections==='boolean'&&
+      typeof boundedProposals==='boolean'&&(!boundedProposals||pathBudget===12),'bounded acoustic processing settings');
     const rebuild=this.processingSettings?.maxReflectors!==maxReflectors;
-    if(rebuild||this.processingSettings?.pathBudget!==pathBudget||this.processingSettings?.earlyReflections!==earlyReflections)this.prepareSequence++;
-    this.processingSettings={pathBudget,maxReflectors,earlyReflections};
+    const changed=rebuild||this.processingSettings?.pathBudget!==pathBudget||this.processingSettings?.earlyReflections!==earlyReflections||
+      (this.processingSettings?.boundedProposals===true)!==boundedProposals;
+    if(changed)this.prepareSequence++;
+    this.processingSettings={pathBudget,maxReflectors,earlyReflections,...(boundedProposals?{boundedProposals:true}:{})};
     if(rebuild&&this.scene)this.candidates=candidatePaths(this.scene,{maxReflectors});
+    if(changed)this.#boundedCandidates=this.#boundedForScene01(this.scene,this.candidates,this.processingSettings);
     // Quality/backend changes do not change geometric identity or PCM history.
+  }
+  #boundedForScene01(scene,candidates,settings){
+    return settings?.boundedProposals&&settings.earlyReflections&&candidates.length>settings.pathBudget
+      ? boundedReflectionProposals(scene,candidates,settings.pathBudget):null;
   }
   observe(snapshot) {
     requireValue(
@@ -246,6 +289,7 @@ export class CausalSimulation {
     }
     requireValue(this.epoch < 1000000, "session restart budget");
     if (changing) {
+      this.clearEndedEmissions();
       if(!cameraCut){
         this.records = [];
         this.#sourceKeys.clear();
@@ -286,6 +330,46 @@ export class CausalSimulation {
     }
     this.stats.observations++;
   }
+  endEmission(sourceId,terminalPose,lastEmissionFrame,validUntilGeometryMs,authority=null,owner=null) {
+    const current=this.records.at(-1),history=this.#sourceKeys.get(sourceId);
+    const scene=this.scene,terminalTime=(lastEmissionFrame+1)/FS;
+    if(!scene?.tile||!current?.listener.valid||!current.sources[sourceId]?.valid||!history?.length||
+      !Number.isInteger(lastEmissionFrame)||lastEmissionFrame<0||
+      terminalTime<=current.time||terminalTime-current.time>inFlightBlockFrames/FS+1e-9||
+      !Number.isFinite(validUntilGeometryMs)||validUntilGeometryMs<=scene.tile.createdAt||
+      authority!==null&&typeof authority!=='function')return null;
+    if(this.#endedEmissions.has(sourceId)||this.#endedEmissions.size>=maximumEndedEmitters)return null;
+    const source=current.sources[sourceId],terminal=state(terminalPose);
+    if(!terminal.valid||terminal.generation!==source.generation||source.roadScatter||
+      length(terminal.position.map((v,i)=>v-source.position[i]))>100*(terminalTime-current.time)+1e-6||
+      dot(terminal.forward,source.forward)<=-.99||dot(terminal.up,source.up)<=-.99)return null;
+    // Take the continuous suffix of the already observed generation. The
+    // terminal pose contributes a geometric endpoint, never a new PCM frame.
+    const generation=history.at(-1).generation;
+    let first=history.length-1;
+    while(first>0&&history[first-1].generation===generation&&history[first-1].valid&&
+      history[first].time-history[first-1].time<=this.extrapolationLimit+1e-9)first--;
+    const keys=history.slice(first);
+    keys.push(Object.freeze({...terminal,time:terminalTime,generation}));
+    const evidence=Object.freeze({geometryKey:scene.geometryKey,lastEmissionFrame,
+      ...(owner?{owner:Object.freeze({...owner})}:{}),
+      validUntilGeometryMs:Math.min(validUntilGeometryMs,tileValidUntil(scene.tile))});
+    this.#endedEmissions.set(sourceId,{generation,id:sourceId,evidence,authority,track:{keys,discontinuityGuard:.05},
+      reclaimAt:lastEmissionFrame/FS+scene.config.maxDelay});
+    this.stats.inFlightActive=this.#endedEmissions.size;
+    return {generation,evidence};
+  }
+  clearEndedEmissions(){
+    this.#endedEmissions.clear();
+    this.stats.inFlightActive=0;
+  }
+  pruneEndedEmissions(now,geometryTimeMs){
+    for(const [id,drain] of this.#endedEmissions)
+      if(now>drain.reclaimAt||!Number.isFinite(geometryTimeMs)||drain.authority&&!drain.authority()||
+        geometryTimeMs+inFlightBlockFrames*1000/FS>drain.evidence.validUntilGeometryMs)this.#endedEmissions.delete(id);
+    this.stats.inFlightActive=this.#endedEmissions.size;
+  }
+  permitsEndedPath(path){return this.#endedEmissions.get(path.sourceId)?.evidence===path.inFlight;}
   track(kind, id, now) {
     const track=this.#retainedTrack(kind,id,now);
     return track?{...track,keys:track.keys.map(k=>({...k}))}:null;
@@ -338,6 +422,7 @@ export class CausalSimulation {
     const listener = this.#retainedTrack("listener", null, now);
     if(soundMap)soundMap.listener=listener?.keys.at(-1)??null;
     if (!listener || !this.scene) {
+      this.clearEndedEmissions();
       if(soundMap){
         soundMap.reason=!listener?'listener-unavailable':'geometry-unavailable';
         for(const id of Object.keys(latest.sources)){
@@ -364,25 +449,36 @@ export class CausalSimulation {
       this.#rankedCandidates=this.candidates;
       this.#rankedSelector=fleetReflectionSelector(this.scene,this.candidates);
     }
-    for (const [id, current] of Object.entries(latest.sources)) {
-      const track = this.#retainedTrack("source", id, now);
-      if (!track) {if(soundMap)soundMap.unavailableSources.push({id,reason:'source-history-unavailable'});continue;}
+    if(this.#endedEmissions.size)this.pruneEndedEmissions(now,geometryTimeMs??this.scene.tile.createdAt+now*1000);
+    const prepareSource=(id,current,track,drain=null)=>{
+      if (!track) {if(soundMap)soundMap.unavailableSources.push({id,reason:'source-history-unavailable'});return;}
       if(soundMap)soundMap.sources.push({id,...track.keys.at(-1)});
       const source = { track, directivity: current.directivity, nearFieldRadius: current.nearFieldRadius }, plans=[];
       if (current.roadExhaust) source.roadExhaust = true;
-      const candidates=ranked?this.#rankedSelector(id,current.generation,track.keys.at(-1).position,listener.keys.at(-1).position,now):this.candidates;
+      const baseCandidates=this.#boundedCandidates??
+        (ranked?this.#rankedSelector(id,current.generation,track.keys.at(-1).position,listener.keys.at(-1).position,now):this.candidates);
+      const coveredRoad=this.authoredCoveredRoad01;
+      const late=coveredRoad?.sourceIds.includes(id)?coveredRoad.prepareScene(this.scene):null;
+      const candidates=late?.length?[...baseCandidates,...late]:baseCandidates;
       for (const candidate of candidates) {
         if(this.processingSettings?.earlyReflections===false&&candidate.surfaces.length)continue;
         const plan=preparePath(source,candidate),queries=pathSegments(plan),offset=segments.length;
+        if(drain&&offset+queries.length>16384)continue;
         segments.push(...queries);
         // A worker-selected support can reach the adjacent finite face as
         // the emitter moves. Report the ordered faces used for this solution.
         plans.push({plan,candidate:plan.candidate??candidate,offset,count:queries.length});
       }
-      sources.push({id,track,plans,...(this.roadScattering&&current.roadScatter?{roadScatter:true}:{})});
+      sources.push({id,track,plans,drain,...(this.roadScattering&&current.roadScatter?{roadScatter:true}:{})});
+    };
+    for(const [id,current] of Object.entries(latest.sources)){
+      if(this.#endedEmissions.get(id)?.generation===sourceGenerations[id])continue;
+      prepareSource(id,current,this.#retainedTrack("source",id,now));
     }
+    for(const drain of this.#endedEmissions.values())prepareSource(drain.id,drain.track.keys.at(-2),drain.track,drain);
     requireValue(segments.length<=16384,'bounded prepared visibility workload');
-    return {prepareSequence,observations,now,age,paths,sourceGenerations,sources,segments,scene:this.scene,geometryEpoch:this.geometryEpoch,soundMap};
+    return {prepareSequence,observations,now,age,paths,sourceGenerations,sources,segments,scene:this.scene,geometryEpoch:this.geometryEpoch,soundMap,
+      ...(this.authoredFiniteEdge01?{wedgeListener:listener,wedgeGeometryTimeMs:geometryTimeMs}:{})};
   }
   completeUpdate(frame,queries=null) {
     requireValue(frame.prepareSequence===this.prepareSequence&&frame.prepareSequence>this.completedPrepareSequence&&
@@ -399,17 +495,19 @@ export class CausalSimulation {
     const reasons=evidence?new Map(frame.scene.tile.missingRegions.map(r=>[r.id,r.reason])):null;
     const evidenceMaterialBasis=evidence?basis=>basis?.map(m=>({...m,
       observedMaterialId:frame.scene.tile.surfaces.find(s=>s.id===m.surface)?.material.observedId??null}))??null:null;
-    for(const {id,track,plans,roadScatter} of sources){
+    for(const {id,track,plans,roadScatter,drain} of sources){
       const eligible=[];
+      let laterReturns;
       const parents=roadScatter&&!frame.scene.directPath&&
         (installed||frame.scene.tile.coverage==='complete-synthetic')?new Map():null;
       let solvedSupports;
-      for(const {plan,candidate,offset,count} of plans){
-        const p=finishPath(plan,queries?queries.slice(offset,offset+count):null,this.stats);
+      for(const {plan,candidate,offset} of plans){
+        const p=finishPath(plan,queries,this.stats,offset);
         if(evidence&&candidate.surfaces.length===0&&evidence.direct.length<6){
           evidence.direct.push({sourceId:id,status:p.status,visibility:p.visibility??null,
            source:plan.state?.position??null,listener:plan.listener?.position??null,distance:p.distance??null,delay:p.delay??null,
            arrivalDirection:p.arrivalDirection??null,bands:p.bands??null,materialBasis:evidenceMaterialBasis(p.materialBasis),
+           ...(p.coverageLegs01?{coverageLegs01:p.coverageLegs01}:{}),
            knownHits:p.hits?.length??0,uncertainty:[...new Set(p.unmappedRegions?.map(key=>reasons.get(key))??[])]});
         }
         if(installed&&candidate.surfaces.length===0&&p.status==='blocked-no-modelled-path')
@@ -418,9 +516,13 @@ export class CausalSimulation {
           this.#installedPropagation01.directWithheldWithKnownHit++;
         const visual=frame.soundMap?{sourceId:id,plan,candidate,result:p,reason:p.status,identity:null}:null;
         if(visual)frame.soundMap.candidates.push(visual);
+        const support = candidate.continuityId;
+        const coveredRoad = this.authoredCoveredRoad01 && support?.startsWith(authoredCoveredRoadPrefix01);
         if (
           p.status !== "renderable" ||
-          p.generation !== sourceGenerations[id]
+          p.generation !== (drain?.generation??sourceGenerations[id]) ||
+          drain&&((!coveredRoad&&p.emissionTime*FS>=drain.evidence.lastEmissionFrame+1)||
+            p.visibility==='conditional-direct-unknown-coverage')
         ) {
           this.stats.rejectedPaths++;
           if(visual&&p.status==='renderable')visual.reason='source-generation-unavailable';
@@ -434,7 +536,6 @@ export class CausalSimulation {
         // Adjacent finite faces can carry the same acoustic arrival. Preserve
         // the read cursor across their shared edge, while reporting the face
         // that actually passed this block's geometry and visibility checks.
-        const support = candidate.continuityId;
         if (support && solvedSupports?.has(support)) {
           this.stats.rejectedPaths++;
           if (visual) visual.reason = 'duplicate-support-arrival';
@@ -456,6 +557,11 @@ export class CausalSimulation {
           if(visual)visual.reason='emission-rate-outside-budget';
           continue;
         }
+        if(coveredRoad&&drain&&p.emissionTime*FS-rate*coveredRoadInterpolationDelayFrames01>=drain.evidence.lastEmissionFrame+1){
+          this.stats.rejectedPaths++;
+          if(visual)visual.reason='source-generation-unavailable';
+          continue;
+        }
         this.previous.set(identity, {
           time: now,
           emissionTime: p.emissionTime,
@@ -466,6 +572,7 @@ export class CausalSimulation {
         const entry={
           id: identity,
           ...(support ? {candidateId: candidate.id} : {}),
+          ...(coveredRoad ? {authoredCoveredRoad01:true,interpolationDelayFrames:coveredRoadInterpolationDelayFrames01} : {}),
           sourceId: id,
           generation: p.generation,
           emissionFrame: p.emissionTime * FS,
@@ -481,16 +588,20 @@ export class CausalSimulation {
           distance: p.distance,
           delay: p.delay,
           order: p.order,
+          ...(p.coverageLegs01?{coverageLegs01:p.coverageLegs01}:{}),
+          ...(drain?{inFlight:drain.evidence}:{}),
           ...(p.visibility==='conditional-direct-unknown-coverage'?{coverageFallback:'conditional-direct-unknown-coverage'}:{}),
         };
-        eligible.push(entry);
-        if(parents&&p.order>0&&roadScatterSupport(plan,p))parents.set(identity,{plan,p});
+        if(coveredRoad) (laterReturns??=[]).push(entry);
+        else {
+          eligible.push(entry);
+          if(parents&&p.order>0&&roadScatterSupport(plan,p))parents.set(identity,{plan,p});
+        }
       }
-      eligible.sort(
-        (a, b) =>
-          Math.max(...b.bands) - Math.max(...a.bands) ||
-          a.id.localeCompare(b.id),
-      );
+      const strongestFirst=(a,b)=>Math.max(...b.bands)-Math.max(...a.bands)||a.id.localeCompare(b.id);
+      eligible.sort(strongestFirst);
+      // Spend only unoccupied path budget on the extra authored returns.
+      if(laterReturns)eligible.push(...laterReturns.sort(strongestFirst));
       availablePaths=Math.max(availablePaths,eligible.length);
       const budget=this.processingSettings?.pathBudget??this.scene.config.maxPaths;
       // An explicitly extended scatter window reserves its taps inside the
@@ -498,15 +609,19 @@ export class CausalSimulation {
       const lateFacadeScatter = !!parents && this.scene.config.lateFacadeScatter === true;
       const reserveScatter = parents && (budget <= 64 - roadScatterLimit ||
         this.scatteredReflectionDelay !== undefined || lateFacadeScatter);
-      const specularBudget = reserveScatter ? Math.min(budget, 64 - roadScatterLimit - Number(lateFacadeScatter)) : budget;
+      const scatterCapacity=roadScatterLimit+Number(lateFacadeScatter);
+      const specularBudget = reserveScatter
+        ? this.processingSettings?.boundedProposals ? budget-scatterCapacity : Math.min(budget,64-scatterCapacity)
+        : budget;
       // Explicit quality selection reserves a valid direct contribution rather
       // than allowing stronger reflections to evict its continuous identity.
       if(this.processingSettings){const direct=eligible.findIndex(p=>p.order===0);if(direct>0)eligible.unshift(...eligible.splice(direct,1));}
+      const remaining=drain?Math.max(0,specularBudget-paths.filter(p=>p.sourceId===id).length):specularBudget;
       this.stats.prunedPaths += Math.max(
         0,
-        eligible.length - specularBudget,
+        eligible.length - remaining,
       );
-      const chosen=eligible.slice(0,specularBudget);
+      const chosen=eligible.slice(0,remaining);
       if(reserveScatter){
         // Prefer one early and the deeper routes as finite supports for
         // quiet later arrivals.
@@ -546,6 +661,7 @@ export class CausalSimulation {
               ...(this.headDirections && { arrivalHeadDirection: headArrivalDirection(response.arrivalDirection,
                 arrivalPlan.listener.right, arrivalPlan.listener.forward, arrivalPlan.listener.up) }),
               distance:response.distance,delay:response.delay,order:response.order,
+              ...(response.coverageLegs01?{coverageLegs01:response.coverageLegs01}:{}),
               scatter:true,scatterReferenceBand:parent.scatterReferenceBand,
               ...(evidence?{diagnosticReflection:{source:arrivalPlan.state.position,listener:arrivalPlan.listener.position,
                 bouncePoints:response.points,materialBasis:evidenceMaterialBasis(response.materialBasis)}}:{})
@@ -557,8 +673,15 @@ export class CausalSimulation {
       }
       if(evidence)for(const p of chosen)if(p.order&&evidence.reflected.length<6)evidence.reflected.push({
        sourceId:id,distance:p.distance,delay:p.delay,arrivalDirection:p.arrivalDirection,arrivalOrigin:p.arrivalOrigin,
-       bands:p.bands,...(p.scatter?{scatter:true}:{}),...p.diagnosticReflection});
-      paths.push(...chosen);
+       bands:p.bands,...(p.coverageLegs01?{coverageLegs01:p.coverageLegs01}:{}),
+       ...(p.scatter?{scatter:true}:{}),...p.diagnosticReflection});
+      const wedge=this.authoredFiniteEdge01?.path(frame.scene,{sourceId:id,track,listenerTrack:frame.wedgeListener,
+        time:now,geometryTimeMs:frame.wedgeGeometryTimeMs,generation:drain?.generation??sourceGenerations[id],
+        geometrical:chosen,receiverEpoch:this.epoch,inFlight:drain?.evidence});
+      if(wedge){
+        paths.push(wedge);
+        if(frame.soundMap)frame.soundMap.candidates.push({sourceId:id,identity:wedge.id,wedge});
+      }else paths.push(...chosen);
       if(installed)for(const p of chosen)if(p.order>0)this.#installedPropagation01.selectedReflections++;
     }
     // Old path-rate records are bounded independently from telemetry lifetime.
@@ -596,7 +719,106 @@ export class CausalSimulation {
   }
 }
 
+function writeSourceFrame(sources, write, frame, sampleIndex, lowK, highK) {
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i],
+      x = s.input[sampleIndex];
+    requireValue(Number.isFinite(x) && Math.abs(x) <= 1, "invalid dry PCM");
+    s.low += lowK * (x - s.low);
+    s.upper += highK * (x - s.upper);
+    let low=s.low, upper=s.upper;
+    const poles=s.additionalBandPoles;
+    if(poles){
+      // Cascaded causal low-passes narrow the high-frequency leakage
+      // from strongly weighted lower bands over long routes. Keep the
+      // telescoping low + (upper-low) + (dry-upper) reconstruction.
+      for(let k=0;k<poles.length;k+=2){
+        low=poles[k]+=lowK*(low-poles[k]);
+        upper=poles[k+1]+=highK*(upper-poles[k+1]);
+      }
+    }
+    if(s.finiteEdgeHistory01)writeFiniteEdgeHistory01(s.finiteEdgeHistory01,write,x,s.generation,frame);
+    s.bands[0][write] = low;
+    s.bands[1][write] = upper - low;
+    s.bands[2][write] = x - upper;
+    s.frames[write] = frame;
+    s.generations[write] = s.generation;
+  }
+}
+
+function advanceArrivalCursor(renderer, slot, frame, measureSpatialSteps) {
+  const previousRate = slot.previousReadRate;
+  if(renderer.continuousRates){
+    slot.rate += renderer.smooth * (slot.rateTarget - slot.rate);
+    slot.correction += renderer.smooth * ((slot.correctionLeft > 0 ? slot.correctionTarget : 0) - slot.correction);
+  }
+  const requestedRate = slot.rate + (renderer.continuousRates||slot.correctionLeft>0?slot.correction:0);
+  // Smoothed approach Doppler cannot advance past the next emitted dry
+  // sample when distance reaches zero. Bound the cursor slope, not PCM:
+  // no future samples, silent fallback, ring reset or added delay buffer.
+  const readRate=renderer.continuousRates?Math.min(requestedRate,Math.max(0,frame+1-slot.cursor)):requestedRate;
+  if(readRate<requestedRate-1e-12){
+    renderer.stats.causalRateBoundFrames++;
+    if(renderer.stats.firstCausalRateBoundFrame<0)renderer.stats.firstCausalRateBoundFrame=frame;
+    renderer.stats.lastCausalRateBoundFrame=frame;
+    renderer.stats.maximumCausalRateReduction=Math.max(renderer.stats.maximumCausalRateReduction,requestedRate-readRate);
+  }
+  if(measureSpatialSteps&&previousRate!==null)renderer.stats.maximumRateStep = Math.max(renderer.stats.maximumRateStep, Math.abs(readRate - previousRate));
+  slot.previousReadRate=readRate;
+  slot.cursor = renderer.continuousRates?Math.min(frame+1,slot.cursor+readRate):slot.cursor+readRate;
+  if (slot.correctionLeft > 0) slot.correctionLeft--;
+}
+
+function advanceArrivalGainAndPan(renderer, slot, gain, target, measureSpatialSteps, frame) {
+  // The attack or release envelope is shared by all three bands.
+  const oldLow=gain[0], oldMid=gain[1], oldHigh=gain[2];
+  let lowGain, midGain, highGain;
+  if (slot.releaseLeft) {
+    const release=(slot.releaseLeft-1)/slot.releaseLeft;
+    lowGain=oldLow*release; midGain=oldMid*release; highGain=oldHigh*release;
+  } else if (slot.attackLeft) {
+    const attack=1-(slot.attackLeft-1)/slot.attackTotal;
+    lowGain=slot.attackTarget[0]*attack; midGain=slot.attackTarget[1]*attack; highGain=slot.attackTarget[2]*attack;
+  } else {
+    lowGain=oldLow+renderer.smooth*(target[0]-oldLow);
+    midGain=oldMid+renderer.smooth*(target[1]-oldMid);
+    highGain=oldHigh+renderer.smooth*(target[2]-oldHigh);
+  }
+  gain[0]=lowGain; gain[1]=midGain; gain[2]=highGain;
+  if(measureSpatialSteps)renderer.stats.maximumGainStep=Math.max(renderer.stats.maximumGainStep,
+    Math.abs(lowGain-oldLow),Math.abs(midGain-oldMid),Math.abs(highGain-oldHigh));
+  if (slot.releaseLeft) slot.releaseLeft--;
+  if(slot.attackLeft)slot.attackLeft--;
+  const previousPan = slot.pan;
+  if(slot.panTrajectoryLeft){
+    const proposed=slot.pan+(slot.panTrajectoryFresh?0:slot.panStep),
+      residual=slot.panKnown-proposed,
+      followed=proposed+renderer.panResidualSmooth*residual,
+      low=Math.min(slot.pan,slot.panKnown),high=Math.max(slot.pan,slot.panKnown);
+    // A stale residual must not carry a descending trajectory past its
+    // known endpoint, or move away from the current genuinely known pan.
+    // This bounds the spatial parameter, never clips source/output PCM.
+    slot.pan=Math.max(low,Math.min(high,followed));
+    if(slot.pan!==followed)renderer.stats.panResidualBoundFrames++;
+    slot.panKnown+=slot.panStep;slot.panTrajectoryLeft--;slot.panTrajectoryFresh=false;
+    if(Math.abs(residual)>renderer.stats.maximumPanResidual){
+      renderer.stats.maximumPanResidual=Math.abs(residual);renderer.stats.maximumPanResidualFrame=frame;
+    }
+    if(Math.abs(residual)>1e-6){
+      renderer.stats.panResidualFrames++;
+      if(renderer.stats.firstPanResidualFrame<0)renderer.stats.firstPanResidualFrame=frame;
+      renderer.stats.lastPanResidualFrame=frame;
+    }
+    renderer.stats.panReconstructedFrames++;
+  }else slot.pan += renderer.smooth * (slot.panTarget - slot.pan);
+  if(measureSpatialSteps)renderer.stats.maximumPanStep = Math.max(renderer.stats.maximumPanStep, Math.abs(slot.pan - previousPan));
+}
+
 export class StreamingRenderer {
+  #hasSeenPathControl = false;
+  #needsSlotSweep = false;
+  #steadyPanGains;
+  #silentStartupEnd = 0;
   constructor({
     sourceIds = ["beacon"],
     maxPathsPerSource = 12,
@@ -761,6 +983,7 @@ export class StreamingRenderer {
         headResponseArrayBytes: this.binaural.arrayBytes(this.slots.length) }),
     };
     this.controlFrame = -Infinity;
+    this.#steadyPanGains = this.binaural ? null : new Float64Array(this.slots.length * 2);
     this.ownedArrayBytes =
       [...this.sources.values()].reduce(
         (n, s) =>
@@ -771,6 +994,19 @@ export class StreamingRenderer {
         0,
       ) +
       this.slots.length * (this.continuousTransitions?72:48) + (this.activeSlotIndices?.byteLength ?? 0);
+  }
+  prepareAuthoredFiniteEdge01(sourceIds) {
+    const bytes=(this.historyFrames*4+32)*sourceIds.length;
+    requireValue(!this.binaural&&!this.finiteEdgeHistoryPrepared01&&this.ownedArrayBytes+bytes<=maximumPcmHistoryBytes&&
+      sourceIds.every(id=>this.sources.has(id)),'Bounded authored speaker history');
+    for(const id of sourceIds)this.sources.get(id).finiteEdgeHistory01=createFiniteEdgeHistory01(this.historyFrames);
+    // The two kinds of arrival reuse the same slots throughout the passage.
+    for(const slot of this.slots)slot.finiteEdgeMix01=null;
+    this.finiteEdgeHistoryPrepared01=true;
+    this.ownedArrayBytes+=bytes;
+  }
+  get mixerScratchBytes() {
+    return this.#steadyPanGains?.byteLength ?? 0;
   }
   setPathBudget(maxPathsPerSource) {
     requireValue(Number.isInteger(maxPathsPerSource) && maxPathsPerSource >= 1 &&
@@ -813,6 +1049,7 @@ export class StreamingRenderer {
     const source = this.sources.get(id);
     requireValue(source, "known source history");
     source.frames.fill(-1);
+    source.finiteEdgeHistory01?.poles.fill(0);
     source.low = source.upper = 0;
     source.additionalBandPoles?.fill(0);
   }
@@ -822,6 +1059,8 @@ export class StreamingRenderer {
       s && Number.isSafeInteger(generation) && generation > 0,
       "source generation",
     );
+    // A replayed active control cannot reopen a sealed emission generation.
+    if(generation<=s.sealedGeneration)return;
     if (s.generation !== generation) {
       s.generation = generation;
       s.generationFrame = this.frame;
@@ -829,6 +1068,19 @@ export class StreamingRenderer {
       s.upper = 0;
       s.additionalBandPoles?.fill(0);
     }
+  }
+  sealSourceEmission(id,generation,evidence) {
+    const source=this.sources.get(id);
+    requireValue(source?.generation===generation,'emission fence must bind the currently written generation');
+    // Leave previous samples and their original tags in place. Future
+    // zero/sibling/reused-slot writes cannot carry this retired tag.
+    source.generation=0;
+    source.sealedGeneration=generation;
+    source.endedEmission=evidence;
+    source.generationFrame=this.frame;
+    source.low=source.upper=0;
+    source.additionalBandPoles?.fill(0);
+    for(const slot of this.slots)if(slot.active&&slot.source===source&&slot.generation===generation)slot.inFlight=true;
   }
   accept(control) {
     requireValue(
@@ -854,29 +1106,48 @@ export class StreamingRenderer {
       control.sourceGenerations ?? {},
     ))
       if (this.sources.has(id)) this.setSourceGeneration(id, generation);
+    // Speaker slots have zero targets and no occupancies until the first
+    // nonempty control. Preserve that state without sweeping the reserve.
+    const clearExistingSlots = this.#hasSeenPathControl || this.binaural;
+    if (control.paths.length > 0) this.#hasSeenPathControl = true;
+    else if (!clearExistingSlots) return;
+    const speakerIndices = this.binaural ? null : this.activeSlotIndices;
+    const previousIndices = this.#needsSlotSweep ? null : speakerIndices;
+    // If validation throws after an insertion, the old index can omit that
+    // slot. Recover with the full sweep on the next accepted control.
+    if (speakerIndices) this.#needsSlotSweep = true;
     let lastOccupied=-1;
-    for (let index=0;index<this.slots.length;index++) {
-      const slot=this.slots[index];
-      if(slot.active)lastOccupied=index;
-      // Every target is exactly three bands. Keep clearing every slot (even
-      // inactive signed-zero targets) without a native fill call per slot.
-      const target = slot.target;
-      target[0] = 0;
-      target[1] = 0;
-      target[2] = 0;
-      slot.present = false;
+    if (clearExistingSlots) {
+      const count = previousIndices ? this.activeSlotCount : this.slots.length;
+      for (let i=0;i<count;i++) {
+        const index = previousIndices ? previousIndices[i] : i;
+        const slot=this.slots[index];
+        if(slot.active)lastOccupied=index;
+        // PCM can end a path before the next control. Clear its previously
+        // indexed slot too, including any inactive signed-zero target.
+        const target = slot.target;
+        target[0] = 0;
+        target[1] = 0;
+        target[2] = 0;
+        slot.present = false;
+      }
     }
     let firstFree=0;
     if (this.binaural) this.binaural.choosePaths(control.paths, this.sources);
     for (const p of control.paths) {
+      const source=this.sources.get(p.sourceId);
+      if(p.generation<=source?.sealedGeneration&&
+        (p.generation!==source.sealedGeneration||!p.inFlight||p.inFlight!==source.endedEmission))continue;
       requireValue(
-        this.sources.has(p.sourceId) &&
+        source &&
           typeof p.id === "string" &&
           Number.isSafeInteger(p.generation) &&
           p.generation > 0 &&
           Number.isFinite(p.emissionFrame) &&
           p.emissionFrame <= control.frame + 1e-6 &&
           p.emissionFrame >= control.frame - this.historyFrames &&
+          (p.interpolationDelayFrames===undefined||p.authoredCoveredRoad01===true&&
+            p.interpolationDelayFrames===coveredRoadInterpolationDelayFrames01) &&
           Number.isFinite(p.rate) &&
           p.rate >= 0.25 &&
           p.rate <= 3 &&
@@ -899,10 +1170,15 @@ export class StreamingRenderer {
       // Keep the original first matching/first free slot order without making
       // per-path search callbacks. Stable arrivals need no new suffix removal:
       // pathKey is only consumed when a genuinely fresh slot is introduced.
+      const coverageFenced=Boolean(p.coverageLegs01||p.finiteEdge01||p.authoredCoveredRoad01);
       let slot;
       for (let i = 0; i <= lastOccupied; i++) {
         const candidate = this.slots[i];
-        if (candidate.active && candidate.id === p.id) { slot = candidate; break; }
+        if (!candidate.active || candidate.id !== p.id) continue;
+        if ((candidate.coverageFenced&&!coverageFenced)||
+            (candidate.finiteEdgeMix01&&candidate.finiteEdgeMix01.key!==p.finiteEdge01?.key)) candidate.active = false;
+        else slot = candidate;
+        break;
       }
       const fresh = !slot,
         pathKey = fresh ? p.id.replace(/:g\d+(?::geometry\d+)?$/,'') : null;
@@ -927,7 +1203,9 @@ export class StreamingRenderer {
         this.stats.pathOverflow++;
         continue;
       }
-      const requested = p.emissionFrame + (this.frame - control.frame) * p.rate;
+      // A past-sided linear reconstruction gives the new finite paths one
+      // receiver frame of support latency. The physical ray delay is unchanged.
+      const requested = p.emissionFrame + (this.frame - control.frame - (p.interpolationDelayFrames??0)) * p.rate;
       // A delayed handoff may extrapolate an approaching path through zero
       // delay. The source has emitted only through the current dry frame.
       const desired = this.continuousRates?Math.min(this.frame,requested):requested;
@@ -935,7 +1213,7 @@ export class StreamingRenderer {
         slot.active = true;
         slot.id = p.id;
         slot.pathKey=pathKey;
-        slot.source = this.sources.get(p.sourceId);
+        slot.source = source;
         slot.generation = p.generation;
         slot.cursor = desired;
         slot.gain.fill(0);
@@ -968,6 +1246,11 @@ export class StreamingRenderer {
       slot.rateTarget = p.rate;
       if(!this.continuousRates)slot.rate=p.rate;
       slot.target.set(p.bands);
+      if(p.finiteEdge01){
+        requireValue(source.finiteEdgeHistory01&&!this.binaural&&p.emissionFrame>=0,'Scoped finite-edge history required');
+        slot.finiteEdgeMix01=prepareFiniteEdgeMix01(slot.finiteEdgeMix01,p,control.frame,fresh);
+        slot.gain.fill(slot.finiteEdgeMix01.previousBound);
+      }else if(slot.finiteEdgeMix01)slot.finiteEdgeMix01=null;
       slot.panTarget = p.pan;
       slot.panTrajectoryLeft=0;
       if(this.continuousRates&&p.panTrajectory&&control.frame===this.frame){
@@ -983,6 +1266,8 @@ export class StreamingRenderer {
         if(p.panTrajectory.frames<512)this.stats.panPartialBlocks++;
       }
       slot.present = true;
+      slot.coverageFenced = coverageFenced;
+      if(p.inFlight||slot.inFlight)slot.inFlight=p.inFlight??null;
       if (this.pcmWitness) {
         slot.witnessOrder = p.order ?? 0;
         if(p.scatter===true||slot.witnessScatter)slot.witnessScatter = p.scatter === true;
@@ -992,6 +1277,9 @@ export class StreamingRenderer {
     for (let index=0;index<=lastOccupied;index++){
       const slot=this.slots[index];
       if (slot.active && !slot.present) {
+        // A proved arrival must be re-authorized by the next control. Keep
+        // the stamped source history so independently valid arrivals can use it.
+        if(slot.inFlight||slot.coverageFenced){slot.active=false;continue;}
         slot.panTrajectoryLeft=0;
         if (!slot.releaseLeft) slot.releaseLeft = 960;
         // An old-generation release may only read PCM before its generation
@@ -1010,8 +1298,44 @@ export class StreamingRenderer {
       for (let i = 0; i <= lastOccupied; i++)
         if (this.slots[i].active) this.activeSlotIndices[this.activeSlotCount++] = i;
     }
+    if (speakerIndices) this.#needsSlotSweep = false;
+  }
+  #writeSilentStartup(left, right, frames) {
+    const start = this.frame, end = start + frames;
+    if (this.pcmWitness || this.#hasSeenPathControl ||
+        this.outputGain !== this.outputTarget || end > this.historyFrames) return false;
+    for (const source of this.sourceList) {
+      const {input} = source;
+      if (source.generationFrame !== undefined || !(input.buffer instanceof ArrayBuffer)) return false;
+      // Only +0 has the exact initial filter and sample representation. In
+      // particular, an invalid sample must reach the ordered writer so it can
+      // stop at the original source/frame boundary.
+      const bits = new Uint32Array(input.buffer, input.byteOffset, frames);
+      for (let i = 0; i < frames; i++) if (bits[i] !== 0) return false;
+    }
+    if (this.binaural && !this.binaural.advanceSilentStartup(frames)) return false;
+    // This prefix is contiguous from frame zero and has never run the scalar
+    // writer. Unwritten bands, finite-edge PCM and poles already contain +0.
+    // Publish the same absolute tags and leave the rest of each ring alone.
+    const first = this.sourceList[0].frames;
+    for (let frame = start; frame < end; frame++) first[frame] = frame;
+    const addresses = first.subarray(start, end);
+    for (const source of this.sourceList) {
+      if (source.frames !== first) source.frames.set(addresses, start);
+      source.generations.fill(source.generation, start, end);
+      if (source.finiteEdgeHistory01) source.finiteEdgeHistory01.generation = source.generation;
+    }
+    const sample = 0 * this.masterGain;
+    left.fill(sample, 0, frames);
+    right.fill(sample, 0, frames);
+    if (this.captureFiniteEdge01) this.lastFiniteEdgeBlock01 = {frame:start, fields:[]};
+    this.#silentStartupEnd = this.frame = end;
+    this.stats.frames += frames;
+    return true;
   }
   process(inputs, left, right, frames = left.length, localStereo = null) {
+    const diagnostic=this.pcmDiagnostic01;
+    diagnostic?.mark('renderer-process-enter');
     requireValue(
       left instanceof Float32Array &&
         right instanceof Float32Array &&
@@ -1041,39 +1365,44 @@ export class StreamingRenderer {
       );
       s.input = inputs[s.id];
     }
+    if (this.#silentStartupEnd !== null) {
+      if (this.frame === this.#silentStartupEnd && localStereo === null &&
+          this.#writeSilentStartup(left, right, frames)) {
+        diagnostic?.mark('renderer-process-exit');
+        return frames;
+      }
+      // A normal write or a discontinuity ends the virgin prefix for good.
+      this.#silentStartupEnd = null;
+    }
     const lowK = 1 - Math.exp((-2 * Math.PI * 400) / FS),
       highK = 1 - Math.exp((-2 * Math.PI * 4000) / FS);
     const measureSpatialSteps=this.continuousRates||this.continuousTransitions;
     const sampleStride=this.pcmWitness?.sampleStride;
     const binaural = this.binaural;
+    const steadyPanGains = this.#steadyPanGains;
+    const observedFields=this.captureFiniteEdge01?
+      this.slots.filter(slot=>slot.active&&slot.finiteEdgeMix01):null;
+    if(observedFields)for(const slot of observedFields)beginFiniteEdgeBlock01(slot.finiteEdgeMix01);
+    if (steadyPanGains) {
+      const count = this.activeSlotIndices ? this.activeSlotCount : this.slots.length;
+      for (let p = 0; p < count; p++) {
+        const slot = this.slots[this.activeSlotIndices ? this.activeSlotIndices[p] : p];
+        if (!slot.active) continue;
+        // An equal target and no trajectory keep the equal-power gains
+        // constant throughout this block, including a retiring path.
+        const offset = p * 2;
+        if (!slot.panTrajectoryLeft && slot.pan === slot.panTarget) {
+          steadyPanGains[offset] = Math.sqrt((1 - slot.pan) / 2);
+          steadyPanGains[offset + 1] = Math.sqrt((1 + slot.pan) / 2);
+        } else steadyPanGains[offset] = -1;
+      }
+    }
     for (let j = 0; j < frames; j++) {
       const witness = (sampleStride === 1 || j === 0 || (sampleStride === 16 && j % 16 === 0)) && this.pcmWitness;
       let affected = false;
       const frame = this.frame + j,
         write = frame % this.historyFrames;
-      for (let i = 0; i < this.sourceList.length; i++) {
-        const s = this.sourceList[i],
-          x = s.input[j];
-        requireValue(Number.isFinite(x) && Math.abs(x) <= 1, "invalid dry PCM");
-        s.low += lowK * (x - s.low);
-        s.upper += highK * (x - s.upper);
-        let low=s.low, upper=s.upper;
-        const poles=s.additionalBandPoles;
-        if(poles){
-          // Cascaded causal low-passes narrow the high-frequency leakage
-          // from strongly weighted lower bands over long routes. Keep the
-          // telescoping low + (upper-low) + (dry-upper) reconstruction.
-          for(let k=0;k<poles.length;k+=2){
-            low=poles[k]+=lowK*(low-poles[k]);
-            upper=poles[k+1]+=highK*(upper-poles[k+1]);
-          }
-        }
-        s.bands[0][write] = low;
-        s.bands[1][write] = upper - low;
-        s.bands[2][write] = x - upper;
-        s.frames[write] = frame;
-        s.generations[write] = s.generation;
-      }
+      writeSourceFrame(this.sourceList, write, frame, j, lowK, highK);
       let l = 0,
         r = 0;
       const controlAge = frame - this.controlFrame;
@@ -1091,51 +1420,19 @@ export class StreamingRenderer {
           recordControlAge = false;
         }
         if (controlAge > FS * 0.15 && !slot.releaseLeft) {
+          if (slot.coverageFenced) {slot.active=false;continue;}
           slot.target.fill(0);
           slot.releaseLeft = 960;
         }
-        // The attack or release envelope is shared by all three bands.
-        const oldLow=gain[0], oldMid=gain[1], oldHigh=gain[2];
-        let lowGain, midGain, highGain;
-        if (slot.releaseLeft) {
-          const release=(slot.releaseLeft-1)/slot.releaseLeft;
-          lowGain=oldLow*release; midGain=oldMid*release; highGain=oldHigh*release;
-        } else if (slot.attackLeft) {
-          const attack=1-(slot.attackLeft-1)/slot.attackTotal;
-          lowGain=slot.attackTarget[0]*attack; midGain=slot.attackTarget[1]*attack; highGain=slot.attackTarget[2]*attack;
-        } else {
-          lowGain=oldLow+this.smooth*(target[0]-oldLow);
-          midGain=oldMid+this.smooth*(target[1]-oldMid);
-          highGain=oldHigh+this.smooth*(target[2]-oldHigh);
+        if(slot.finiteEdgeMix01){
+          stepFiniteEdgeMix01(slot,frame,witness);
+          const mix=slot.finiteEdgeMix01;
+          l+=mix.left;r+=mix.right;
+          if(witness)witness.path(slot,mix.left,mix.right,frame);
+          continue;
         }
-        gain[0]=lowGain; gain[1]=midGain; gain[2]=highGain;
-        if(measureSpatialSteps)this.stats.maximumGainStep=Math.max(this.stats.maximumGainStep,
-          Math.abs(lowGain-oldLow),Math.abs(midGain-oldMid),Math.abs(highGain-oldHigh));
-        if (slot.releaseLeft) slot.releaseLeft--;
-        if(slot.attackLeft)slot.attackLeft--;
-        const previousPan = slot.pan;
-        if(slot.panTrajectoryLeft){
-          const proposed=slot.pan+(slot.panTrajectoryFresh?0:slot.panStep),
-            residual=slot.panKnown-proposed,
-            followed=proposed+this.panResidualSmooth*residual,
-            low=Math.min(slot.pan,slot.panKnown),high=Math.max(slot.pan,slot.panKnown);
-          // A stale residual must not carry a descending trajectory past its
-          // known endpoint, or move away from the current genuinely known pan.
-          // This bounds the spatial parameter, never clips source/output PCM.
-          slot.pan=Math.max(low,Math.min(high,followed));
-          if(slot.pan!==followed)this.stats.panResidualBoundFrames++;
-          slot.panKnown+=slot.panStep;slot.panTrajectoryLeft--;slot.panTrajectoryFresh=false;
-          if(Math.abs(residual)>this.stats.maximumPanResidual){
-            this.stats.maximumPanResidual=Math.abs(residual);this.stats.maximumPanResidualFrame=frame;
-          }
-          if(Math.abs(residual)>1e-6){
-            this.stats.panResidualFrames++;
-            if(this.stats.firstPanResidualFrame<0)this.stats.firstPanResidualFrame=frame;
-            this.stats.lastPanResidualFrame=frame;
-          }
-          this.stats.panReconstructedFrames++;
-        }else slot.pan += this.smooth * (slot.panTarget - slot.pan);
-        if(measureSpatialSteps)this.stats.maximumPanStep = Math.max(this.stats.maximumPanStep, Math.abs(slot.pan - previousPan));
+        advanceArrivalGainAndPan(this, slot, gain, target, measureSpatialSteps, frame);
+        const lowGain = gain[0], midGain = gain[1], highGain = gain[2];
         if (
           lowGain < 1e-9 && midGain < 1e-9 && highGain < 1e-9 &&
           slot.target[0] === 0 &&
@@ -1168,6 +1465,9 @@ export class StreamingRenderer {
         } else for (let tap = 0; tap < 2; tap++) {
           const index = k + tap,
             weight = tap ? f : 1 - f;
+          // Past the final stamped emission, a fractional tap has zero
+          // support. Keep the weight of the last stamped tap unchanged.
+          if (index > slot.inFlight?.lastEmissionFrame) continue;
           const diag = this.historyDiagnostics;
           if (index < 0 || index > frame) {
             if (diag && weight > 0) {
@@ -1201,32 +1501,14 @@ export class StreamingRenderer {
           pathLeft = slot.binaural.left;
           pathRight = slot.binaural.right;
         } else {
-          pathLeft = x * Math.sqrt((1 - slot.pan) / 2);
-          pathRight = x * Math.sqrt((1 + slot.pan) / 2);
+          const offset = p * 2, leftGain = steadyPanGains[offset];
+          pathLeft = x * (leftGain >= 0 ? leftGain : Math.sqrt((1 - slot.pan) / 2));
+          pathRight = x * (leftGain >= 0 ? steadyPanGains[offset + 1] : Math.sqrt((1 + slot.pan) / 2));
         }
         l += pathLeft;
         r += pathRight;
         if (witness) witness.path(slot, pathLeft, pathRight, frame);
-        const previousRate = slot.previousReadRate;
-        if(this.continuousRates){
-          slot.rate += this.smooth * (slot.rateTarget - slot.rate);
-          slot.correction += this.smooth * ((slot.correctionLeft > 0 ? slot.correctionTarget : 0) - slot.correction);
-        }
-        const requestedRate = slot.rate + (this.continuousRates||slot.correctionLeft>0?slot.correction:0);
-        // Smoothed approach Doppler cannot advance past the next emitted dry
-        // sample when distance reaches zero. Bound the cursor slope, not PCM:
-        // no future samples, silent fallback, ring reset or added delay buffer.
-        const readRate=this.continuousRates?Math.min(requestedRate,Math.max(0,frame+1-slot.cursor)):requestedRate;
-        if(readRate<requestedRate-1e-12){
-          this.stats.causalRateBoundFrames++;
-          if(this.stats.firstCausalRateBoundFrame<0)this.stats.firstCausalRateBoundFrame=frame;
-          this.stats.lastCausalRateBoundFrame=frame;
-          this.stats.maximumCausalRateReduction=Math.max(this.stats.maximumCausalRateReduction,requestedRate-readRate);
-        }
-        if(measureSpatialSteps&&previousRate!==null)this.stats.maximumRateStep = Math.max(this.stats.maximumRateStep, Math.abs(readRate - previousRate));
-        slot.previousReadRate=readRate;
-        slot.cursor = this.continuousRates?Math.min(frame+1,slot.cursor+readRate):slot.cursor+readRate;
-        if (slot.correctionLeft > 0) slot.correctionLeft--;
+        advanceArrivalCursor(this, slot, frame, measureSpatialSteps);
       }
       if (binaural && !binaural.reference) {
         binaural.stepLate();
@@ -1263,8 +1545,10 @@ export class StreamingRenderer {
         d.lastFrame = frame;
       }
     }
+    if(observedFields)this.lastFiniteEdgeBlock01={frame:this.frame,fields:observedFields.map(slot=>finishFiniteEdgeBlock01(slot,frames))};
     this.frame += frames;
     this.stats.frames += frames;
+    diagnostic?.mark('renderer-process-exit');
     return frames;
   }
   get activePaths() {

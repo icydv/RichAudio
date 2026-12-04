@@ -19,6 +19,8 @@ export function stockExteriorPressureGains(sourceIds) {
   for (const id of sourceIds) {
     const match = typeof id === 'string' && /^stock:([a-zA-Z0-9_:-]{1,64}):(engine|exhaust|aero)$/.exec(id);
     if (!match) throw Error('explicit stock role required for pressure calibration');
+    // Authored contact and sampled component emitters use the common exterior headroom trim.
+    if(/^stock:(?:wheel-(?:front|rear)-(?:left|right)|component-[0-4]):aero$/.test(id))continue;
     const [, model, role] = match;
     const present = roles.get(model) ?? new Set(); if(role!=='aero')present.add(role); roles.set(model, present);
   }

@@ -13,6 +13,8 @@ import {
 } from "../research/local-geometry.mjs";
 import { pose, trackPosition, requireValue } from "./contracts.mjs";
 import { capsuleObstruction } from "./capsule-obstruction.mjs";
+import { sceneRegionLegCoverage01 } from "./path-coverage01.mjs";
+export { sceneRegionLegCoverage01 } from "./path-coverage01.mjs";
 const E = 1e-8;
 const coherentBandFrequencies = [200, 1600, 6400];
 const tileLifetimes = new WeakMap();
@@ -26,7 +28,7 @@ function surfaceLookup(tile){
   }
   return index;
 }
-function validUntil(tile) {
+export function tileValidUntil(tile) {
   let until = tileLifetimes.get(tile);
   if (until === undefined) {
     until = tile.surfaces.reduce((end, s) => Math.min(end, s.validUntil), tile.validUntil);
@@ -54,25 +56,42 @@ function finiteVertices(s) {
   return points;
 }
 
+function boundaryInterval(vertices, start, axis, across) {
+  let from=Infinity,to=-Infinity,side=0;
+  for (const point of vertices) {
+    const distance=differenceDot(point,start,across);
+    if (Math.abs(distance)<=E) {
+      const t=differenceDot(point,start,axis);
+      from=Math.min(from,t);
+      to=Math.max(to,t);
+    } else {
+      const next=Math.sign(distance);
+      if (side&&side!==next) return null;
+      side=next;
+    }
+  }
+  return side&&to-from>E ? {from,to,side} : null;
+}
+
 export function sharedReflectionEdge(a,b) {
   if (a===b || reflectionPlaneId(a)!==reflectionPlaneId(b)) return null;
   const av=finiteVertices(a), bv=finiteVertices(b);
   // Numeric plane buckets alone cannot establish connectivity or coplanarity.
   if (!av.every(p=>Math.abs(dot(sub(p,b.center),b.normal))<=E) ||
       !bv.every(p=>Math.abs(dot(sub(p,a.center),a.normal))<=E)) return null;
-  const same=(p,q)=>p.every((x,i)=>Math.abs(x-q[i])<=E);
   for (let i=0;i<av.length;i++) {
     const start=av[i],end=av[(i+1)%av.length];
-    for (let j=0;j<bv.length;j++) {
-      const p=bv[j],q=bv[(j+1)%bv.length];
-      if (same(start,p)&&same(end,q) || same(start,q)&&same(end,p)) {
-        // Overlapping polygons can share an edge on the same side. Only
-        // opposing finite interiors meet as neighbours across the edge.
-        const across=cross(a.normal,sub(end,start));
-        const side=vertices=>vertices.reduce((sum,v)=>sum+dot(sub(v,start),across),0);
-        if(side(av)*side(bv)<0) return [start,end];
-      }
-    }
+    const edge=sub(end,start), span=length(edge);
+    if (span<=E) continue;
+    const axis=scale(edge,1/span), across=cross(a.normal,axis);
+    const second=boundaryInterval(bv,start,axis,across);
+    if (!second) continue;
+    const first=boundaryInterval(av,start,axis,across);
+    // The supports are convex. Their overlap on this supporting line is
+    // one interval, even when either boundary is subdivided or clipped.
+    if (!first || first.side===second.side) continue;
+    const from=Math.max(first.from,second.from),to=Math.min(first.to,second.to);
+    if (to-from>E) return [from,to].map(t=>start.map((x,k)=>x+t*axis[k]));
   }
   return null;
 }
@@ -127,6 +146,17 @@ export function pathGeometry(
 ) {
   return finishPathGeometry(preparePathGeometry(scene,source,listener,surfaces),null,stats);
 }
+function traceLegCoverage(scene, vertices) {
+  const regions = scene.observationModel?.workset?.regions01;
+  return regions ? vertices.slice(1).map((point, leg) => ({
+    leg, ...sceneRegionLegCoverage01(regions, vertices[leg], point)
+  })) : null;
+}
+const hasUncoveredLeg = coverage => coverage?.some(leg => leg.uncoveredInterval !== null);
+function withinActiveWindow(point, anchor, radius) {
+  return Math.abs(point[0]-anchor[0])<=radius && Math.abs(point[1]-anchor[1])<=radius &&
+    Math.abs(point[2]-anchor[2])<=radius;
+}
 // Prepare finite reflection vertices once, then batch visibility independently.
 // The CPU and GPU-screened routes share the exact same path and material math.
 export function preparePathGeometry(scene,source,listener,surfaces,faceAtPoint=null) {
@@ -139,8 +169,17 @@ export function preparePathGeometry(scene,source,listener,surfaces,faceAtPoint=n
   }
   const tile = scene.tile;
   const conditional = scene.observationModel?.visibilityAssumption === 'unobserved-space-assumed-clear';
-  if (!inBox(source, tile.bounds) || !inBox(listener, tile.bounds))
-    return { status: "outside-tile" };
+  const workset = scene.observationModel?.workset;
+  if (!workset?.regions01) {
+    if (!inBox(source, tile.bounds) || !inBox(listener, tile.bounds)) return {status:'outside-tile'};
+    // Some legacy tiles have a wider backing hull than their active window.
+    // Refuse endpoints outside the declared local window while a successor is prepared.
+    if (scene.observationModel?.kind === 'conditional-installed-static-model' &&
+        Number.isFinite(workset?.activeRadius) &&
+        (!withinActiveWindow(source,tile.listenerAnchor,workset.activeRadius) ||
+         !withinActiveWindow(listener,tile.listenerAnchor,workset.activeRadius)))
+      return {status:'coverage-unavailable'};
+  }
   if (!surfaces.length && separation(source, listener) <= E)
     return tile.coverage === "complete-synthetic" &&
       !tile.missingRegions.some((m) => inBox(source, m.bounds)) &&
@@ -192,38 +231,47 @@ export function preparePathGeometry(scene,source,listener,surfaces,faceAtPoint=n
     if (a * b <= E || (s.reflectiveSide === "front" && (a <= E || b <= E)))
       return { status: "wrong-reflecting-side" };
   }
-  return {status:'prepared-geometry',scene,surfaces,source,listener,vertices,points,conditional,distance};
+  const coverageLegs01 = traceLegCoverage(scene, vertices);
+  return {status:'prepared-geometry',scene,surfaces,source,listener,vertices,points,conditional,distance,
+    ...(coverageLegs01 ? {coverageLegs01} : {})};
 }
-export function finishPathGeometry(plan,queries=null,stats={queries:0,surfaceTests:0}) {
+function sharedEndpoint(hit,face,tile,installedTrains) {
+  if (hit.id === face.id) return true;
+  if (!installedTrains) return false;
+  const neighbour = surfaceLookup(tile).get(hit.id);
+  // Only an actual contact on both finite footprints at this endpoint.
+  // A non-coplanar neighbour or an intervening hit still blocks the leg.
+  const edge=neighbour && sharedReflectionEdge(face,neighbour);
+  return edge && distanceToReflectionEdge(hit.point,edge)<=E;
+}
+export function finishPathGeometry(plan,queries=null,stats={queries:0,surfaceTests:0},queryOffset=0) {
   if(plan.status!=='prepared-geometry')return plan;
   const {scene,surfaces,source,listener,vertices,points,conditional,distance}=plan,tile=scene.tile;
+  let coverageLegs01 = plan.coverageLegs01;
+  if (hasUncoveredLeg(coverageLegs01))
+    return {status:'coverage-unavailable',distance,points,coverageLegs01};
+  const installedTrains=scene.config?.installedReflectionTrains===true;
   const hits = [];
   let uncertain = false,ambiguousContact=false;const unmappedRegions=new Set();
   for (let i = 0; i < vertices.length - 1; i++) {
     const a = vertices[i],
       b = vertices[i + 1];
-    const q = queries ? queries[i] : querySegment(tile, a, b);
+    const q = queries ? queries[queryOffset+i] : querySegment(tile, a, b);
     stats.queries++;
     stats.surfaceTests += q.surfaceTests;
-    const sharedEndpoint = (hit, face) => {
-      if (hit.id === face.id) return true;
-      if (scene.config?.installedReflectionTrains !== true) return false;
-      const neighbour = surfaceLookup(tile).get(hit.id);
-      // Only an actual contact on both finite footprints at this endpoint.
-      // A non-coplanar neighbour or an intervening hit still blocks the leg.
-      const edge=neighbour && sharedReflectionEdge(face,neighbour);
-      return edge && distanceToReflectionEdge(hit.point,edge)<=E;
-    };
-    const actual = q.hits.filter(
-      (h) =>
-        !(
-          (i > 0 && Math.abs(h.t) < E && sharedEndpoint(h, surfaces[i - 1])) ||
-          (i < surfaces.length &&
-            Math.abs(h.t - 1) < E && sharedEndpoint(h, surfaces[i]))
-        ),
-    );
-    hits.push(...actual);
+    const orderedHits=q.hits;
+    for (let j=0;j<orderedHits.length;j++) {
+      const h=orderedHits[j];
+      if ((i > 0 && Math.abs(h.t) < E && sharedEndpoint(h,surfaces[i-1],tile,installedTrains)) ||
+          (i < surfaces.length && Math.abs(h.t-1) < E && sharedEndpoint(h,surfaces[i],tile,installedTrains)))
+        continue;
+      hits.push(h);
+    }
     ambiguousContact||=q.ambiguous.length>0;for(const id of q.unknown)unmappedRegions.add(id);
+    if (coverageLegs01 && (q.unknown.length || q.ambiguous.length)) {
+      if (coverageLegs01 === plan.coverageLegs01) coverageLegs01 = [...coverageLegs01];
+      coverageLegs01[i] = {...coverageLegs01[i],unknownRegions:q.unknown,ambiguousSurfaces:q.ambiguous};
+    }
     if (
       q.ambiguous.length ||
       q.unknown.length ||
@@ -235,11 +283,12 @@ export function finishPathGeometry(plan,queries=null,stats={queries:0,surfaceTes
   // conditional direct source, explicitly labelled as such. It grants no
   // reflection/clearance authority, and never bypasses a represented wall or
   // ambiguous contact. Every reflected leg still fails on an unknown region.
-  const unknownDirectFallback=uncertain&&!surfaces.length&&!hits.length&&!ambiguousContact&&unmappedRegions.size>0&&scene.observationModel?.kind==='conditional-installed-static-model';
+  const unknownDirectFallback=!coverageLegs01&&uncertain&&!surfaces.length&&!hits.length&&!ambiguousContact&&unmappedRegions.size>0&&scene.observationModel?.kind==='conditional-installed-static-model';
+  const coverage = coverageLegs01 ? {coverageLegs01} : {};
   if (uncertain&&!unknownDirectFallback) return { status: "unknown", distance, hits,
-    ...(scene.observationModel?.kind==='conditional-installed-static-model'?{ambiguousContact,unmappedRegions:[...unmappedRegions]}:{}) };
+    ...coverage, ...(scene.observationModel?.kind==='conditional-installed-static-model'?{ambiguousContact,unmappedRegions:[...unmappedRegions]}:{}) };
   if (hits.length && surfaces.length)
-    return { status: "blocked-reflection", distance, hits };
+    return { status: "blocked-reflection", distance, hits, ...coverage };
   return {
     status: hits.length ? "blocked" : "clear",
     distance,
@@ -247,7 +296,7 @@ export function finishPathGeometry(plan,queries=null,stats={queries:0,surfaceTes
     hits,
     arrivalDirection: unit(sub(vertices.at(-2), listener)),
     emissionDirection: unit(sub(vertices[1], source)),
-    ...(unknownDirectFallback?{unknownDirectFallback:true,unmappedRegions:[...unmappedRegions]}:{}),
+    ...coverage, ...(unknownDirectFallback?{unknownDirectFallback:true,unmappedRegions:[...unmappedRegions]}:{}),
   };
 }
 export function candidatePaths(scene, {maxReflectors=scene.config.maxReflectors}={}) {
@@ -319,18 +368,19 @@ export function prepareReceiver(scene,listenerTrack,arrivalTime,
     !Number.isFinite(arrivalTime) ||
     arrivalTime < 0 ||
     (!scene.directPath && (!Number.isFinite(geometryTimeMs) || geometryTimeMs < scene.tile.createdAt ||
-    geometryTimeMs >= validUntil(scene.tile)))
+    geometryTimeMs >= tileValidUntil(scene.tile)))
   )
     return () => ({ status: "geometry-time-unavailable" });
   const listener = pose(listenerTrack, arrivalTime);
   if (!listener.valid) return () => ({ status: "listener-unavailable" });
-  return (source,candidate)=>prepareEmission(scene,source,listener,arrivalTime,candidate);
+  const position = [0, 0, 0];
+  return (source,candidate)=>prepareEmission(scene,source,listener,arrivalTime,candidate,position);
 }
-function prepareEmission(scene,source,listener,arrivalTime,candidate) {
+function prepareEmission(scene,source,listener,arrivalTime,candidate,position) {
   let emission = arrivalTime,
     residual = Infinity;
   for (let i = 0; i < 20; i++) {
-    const position = trackPosition(source.track, emission);
+    trackPosition(source.track, emission, position);
     const d = imageDistance(position, candidate.surfaces, listener.position);
     const next = arrivalTime - d / scene.config.soundSpeed;
     residual = Math.abs(next - emission);
@@ -354,23 +404,24 @@ function prepareEmission(scene,source,listener,arrivalTime,candidate) {
     if(geometry.status==='prepared-geometry'){
       const surfaces=geometry.surfaces;
       return prepareEmission(scene,source,listener,arrivalTime,{surfaces,
-        id:'r:'+surfaces.map(s=>s.id).join('>'),continuityId:candidate.continuityId});
+        id:'r:'+surfaces.map(s=>s.id).join('>'),continuityId:candidate.continuityId},position);
     }
     geometry={status:'outside-finite-patch-or-opening'};
   }
   return {status:'prepared-path',scene,source,listener,arrivalTime,candidate,state,emission,residual,geometry};
 }
 export function pathSegments(plan) {
-  if(plan.status!=='prepared-path'||plan.geometry.status!=='prepared-geometry')return [];
+  if(plan.status!=='prepared-path'||plan.geometry.status!=='prepared-geometry'||hasUncoveredLeg(plan.geometry.coverageLegs01))return [];
   return plan.geometry.vertices.slice(0,-1).map((a,i)=>({a,b:plan.geometry.vertices[i+1]}));
 }
-export function finishPath(plan,queries=null,stats={queries:0,surfaceTests:0}) {
+export function finishPath(plan,queries=null,stats={queries:0,surfaceTests:0},queryOffset=0) {
   if(plan.status!=='prepared-path')return plan;
   const {scene,source,listener,arrivalTime,candidate,state,emission,residual}=plan;
-  const g=finishPathGeometry(plan.geometry,queries,stats);
+  const g=finishPathGeometry(plan.geometry,queries,stats,queryOffset);
   if (!["clear", "blocked"].includes(g.status)) return g;
+  const coverage = g.coverageLegs01 ? {coverageLegs01:g.coverageLegs01} : {};
   if (g.distance / scene.config.soundSpeed > scene.config.maxDelay)
-    return { status: "delay-budget" };
+    return { status: "delay-budget", ...coverage };
   let bands = [1, 1, 1],
     materialBasis = [];
   const interactions = candidate.surfaces.length
@@ -378,7 +429,7 @@ export function finishPath(plan,queries=null,stats={queries:0,surfaceTests:0}) {
     : g.hits.map((h) => [h.id, "transmission"]);
   for (const [id, kind] of interactions) {
     const m = scene.materials[id];
-    if (!m) return { status: "material-unknown" };
+    if (!m) return { status: "material-unknown", ...coverage };
     bands = bands.map((x, i) => x * Math.sqrt(m[kind][i]));
     materialBasis.push({
       surface: id,
@@ -390,7 +441,7 @@ export function finishPath(plan,queries=null,stats={queries:0,surfaceTests:0}) {
   let obstruction = null;
   if (bands.every((x) => x === 0)) {
     if (candidate.surfaces.length === 0) obstruction = capsuleObstruction(scene,g.hits,state.position,listener.position);
-    if (!obstruction) return { status: "blocked-no-modelled-path" };
+    if (!obstruction) return { status: "blocked-no-modelled-path", hits: g.hits, ...coverage };
     bands = obstruction.pressure;
     materialBasis = materialBasis.map(entry => ({...entry,kind:'obstruction',
       basis:'authored-assumption',reference:'near-direct-capsule-fresnel-v1'}));
@@ -463,6 +514,8 @@ export function finishPath(plan,queries=null,stats={queries:0,surfaceTests:0}) {
     arrivalDirection: g.arrivalDirection,
     emissionDirection: g.emissionDirection,
     materialBasis,
+    ...coverage,
+    ...(g.hits.length ? { hits: g.hits } : {}),
     ...(obstruction ? { obstruction } : {}),
     nearFieldRadius:source.nearFieldRadius??0,
     geometryEvidence: g.unknownDirectFallback?'conditional-direct-fallback-unmapped-regions':scene.directPath?'conditional-listener-only-no-geometry':scene.observationModel?.kind==='conditional-installed-static-model'?'conditional-genuine-installed-static-model':scene.observationModel ? 'conditional-finite-observed-model' : 'synthetic-model',
@@ -556,8 +609,10 @@ function prepareScatter(plan, early, offset, stats, maximumDelay) {
   if(a*b<=E||(face.reflectiveSide==='front'&&(a<=E||b<=E)))return null;
   const active=[...prefix.surfaces,face];
   const candidate={...plan.candidate,id:plan.candidate.id+':scatter:'+offset,surfaces:active};
+  const vertices=[...prefix.vertices,listener.position];
+  const coverageLegs01=traceLegCoverage(scene,vertices);
   const geometry={...prefix,listener:listener.position,distance,surfaces:active,points:[...prefix.points,contact],
-    vertices:[...prefix.vertices,listener.position]};
+    vertices,...(coverageLegs01 ? {coverageLegs01} : {})};
   const scattered={...plan,candidate,geometry,state,emission,residual};
   const response=finishPath(scattered,null,stats);
   if(response.status!=='renderable')return null;

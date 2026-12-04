@@ -12,6 +12,7 @@ import {
   isDeeplyFrozenTileSnapshot01,
 } from "../research/local-geometry.mjs";
 import { validateCapsuleObstructions } from "./capsule-obstruction.mjs";
+import { validPathCoverageRegions01 } from "./path-coverage01.mjs";
 export const bounds = Object.freeze({
   sources: 16,
   // Absolute opt-in ceilings. Scene defaults below retain the original budget.
@@ -195,6 +196,9 @@ export function acousticScene(tile, materials = {}, options = {}) {
       (installedStatic?observationModel.mode==='installed-static-model'&&observationModel.staticGeometryOnly===true&&observationModel.runtimeActivationVerified===false&&observationModel.installedWorldVerified===false&&/^[a-f0-9]{64}$/.test(observationModel.sourceCatalogueSHA256):['live-snapshot','historical-replay'].includes(observationModel.mode)),
     'explicit observed-model assumptions required');
     requireValue(tile.coverage === 'partial', 'observed coverage must remain partial');
+    const regions = observationModel.workset?.regions01;
+    if (regions !== undefined)
+      requireValue(installedStatic && validPathCoverageRegions01(regions, tile.bounds), 'bounded installed path coverage regions');
   }
   const c = {
     ...tile,
@@ -316,8 +320,8 @@ export function trajectory(keys, { discontinuityGuard = 0.05 } = {}) {
 export function pose(track, t) {
   return sampleTrack(track, t, false);
 }
-export function trackPosition(track, t) {
-  return sampleTrack(track, t, true);
+export function trackPosition(track, t, output) {
+  return sampleTrack(track, t, true, output);
 }
 const sameAxis = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 const sampledIntervals=new WeakMap();
@@ -326,7 +330,7 @@ const interpolateAxis=(a,b,u)=>[
   a[1]+(b[1]-a[1])*u,
   a[2]+(b[2]-a[2])*u,
 ];
-function sampleTrack(track, t, positionOnly) {
+function sampleTrack(track, t, positionOnly, positionOutput) {
   const keys = track.keys;
   let hi=keys.length-1,lo=hi;
   if(t<keys[hi].time||!Number.isFinite(t)){
@@ -347,9 +351,17 @@ function sampleTrack(track, t, positionOnly) {
     b = keys[lo + 1];
   const u = b ? Math.max(0, Math.min(1, (t - a.time) / (b.time - a.time))) : 0;
   const continuous = b && a.generation === b.generation;
-  const position = continuous
-    ? interpolateAxis(a.position,b.position,u)
-    : [...a.position];
+  let position;
+  if (positionOutput) {
+    // The retarded-time solver consumes this position before its next sample.
+    position = positionOutput;
+    for (let axis = 0; axis < 3; axis++)
+      position[axis] = continuous
+        ? a.position[axis] + (b.position[axis] - a.position[axis]) * u
+        : a.position[axis];
+  } else {
+    position = continuous ? interpolateAxis(a.position,b.position,u) : [...a.position];
+  }
   // A fixed axis and a non-antipodal turn keep the basis nondegenerate.
   // A missing observation can leave an unchecked turn in raw source history.
   // Preserve its full basis check. The accepted emission always uses pose().

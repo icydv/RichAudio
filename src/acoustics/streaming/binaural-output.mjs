@@ -248,6 +248,20 @@ export class BinauralOutput {
       }
     }
   }
+  advanceSilentStartup(frames) {
+    if (this.reference) return true;
+    if (this.busInputs.some(input => !Object.is(input, 0)) ||
+        this.directionalBuses.some(bus => bus.residual !== 0 || bus.fade !== 1)) return false;
+    // Before the first accepted path, only the six late-bus cursors move.
+    // Their mirrored histories already contain +0, and no FIR is fading.
+    const shift = frames % this.taps;
+    for (const bus of this.directionalBuses) {
+      bus.at = (bus.at + this.taps - shift) % this.taps;
+      bus.left = bus.right = 0;
+    }
+    this.left = this.right = 0;
+    return true;
+  }
   stepLate() {
     let left = 0, right = 0;
     for (let i = 0; i < this.directionalBuses.length; i++) {

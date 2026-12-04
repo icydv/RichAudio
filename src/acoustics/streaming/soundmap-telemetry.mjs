@@ -2,6 +2,7 @@
 // No ray tracing, IO, awaited work, renderer changes or game calls occur here.
 import {freeze, requireValue,validated} from '../engine/contracts.mjs';
 import {coordinateSpace} from '../research/local-geometry.mjs';
+import {finiteEdgeBandResponse01} from '../engine/authored-finite-edge01.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {SOUND_MAP_WIRE,INSTALLED_GEOMETRY_PROFILE,geometryWireBudget,rememberPreparedGeometryEncoding} from './soundmap-wire.mjs';
 
@@ -56,8 +57,20 @@ export function registerPreparedSoundMapGeometry01(scene,packet,{requestId,bindi
 }
 
 function pathSnapshot(trace,selected){
+  if(trace.wedge){
+    const p=trace.wedge,field=p.finiteEdge01,v=field.evidence,chosen=selected.has(p.id);
+    const edged=v.mode==='edge';
+    return {id:p.id,sourceId:p.sourceId,candidateId:'finite-edge-field',status:chosen?'selected':'pruned',
+      solverStatus:'renderable',reason:chosen?null:'field-budget',order:0,surfaceIds:v.faces,
+      propagation:edged?'diffracted':'geometric-field',vertices:edged?[v.source,v.apex,v.receiver]:[v.source,v.receiver],
+      points:edged?[v.apex]:[],obstructionHits:[],sourceAtEmission:v.source,listenerAtArrival:v.receiver,
+      emissionTimeSeconds:p.emissionFrame/48000,delay:p.delay,distance:p.distance,bands:p.bands,pan:p.pan,
+      arrivalDirection:p.arrivalDirection,materialBasis:[],generation:p.generation,rate:p.rate,
+      finiteEdge:{...v,bandResponse:edged?finiteEdgeBandResponse01(p):[],tapCount:field.components[2].length}};
+  }
   const {plan,candidate,result:p,sourceId,identity,reason}=trace;
   const chosen=identity!==null&&selected.has(identity),status=chosen?'selected':identity?'pruned':unknown(reason)?'unknown':'rejected';
+  const inFlight=chosen?selected.get(identity).inFlight:null;
   // Unavailable endpoints/contact points remain null. Never draw a guessed ray
   // from the current source in place of the solver's retarded emission pose.
   const vertices=plan.geometry?.vertices??(p.status==='renderable'?[plan.state.position,...p.points,plan.listener.position]:null);
@@ -72,7 +85,11 @@ function pathSnapshot(trace,selected){
     arrivalDirection:copyVector(p.arrivalDirection),emissionDirection:copyVector(p.emissionDirection),
     materialBasis:(p.materialBasis??[]).map(m=>({...m})),visibility:p.visibility??null,geometryEvidence:p.geometryEvidence??null,
     visibilityAssumption:p.visibilityAssumption??null,
+    ...(p.coverageLegs01?{coverageLegs01:p.coverageLegs01}:{}),
     generation:p.generation??null,rate:chosen?selected.get(identity).rate:null,
+    ...(inFlight?{inFlight}:{}),
+    ...(selected.get(identity)?.interpolationDelayFrames!==undefined?
+      {interpolationDelayFrames:selected.get(identity).interpolationDelayFrames}:{}),
     ...(p.scatter?{scatter:true,reflectionBasis:'finite-off-specular-authored-concrete'}:{})};
 }
 

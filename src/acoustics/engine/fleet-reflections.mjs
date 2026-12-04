@@ -7,6 +7,32 @@ import {onPatch} from '../research/local-geometry.mjs';
 const limits=[1,2,2,1];
 const near=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])<=.1;
 
+// Explicit 12-path mode trades exhaustive retarded/visibility solves for a
+// finite shortlist. Scene-anchor scores only order proposals. The usual
+// complete solver still decides whether a proposed reflection is audible.
+export function boundedReflectionProposals(scene,candidates,limit){
+  const anchor=scene.tile.listenerAnchor;
+  const installed=scene.config.installedReflectionTrains===true;
+  const ranked=candidates.slice(1).map((candidate,index)=>{
+    // Installed discovery already ranks exact finite routes for this leased
+    // listener/source set. Generic scenes have only an authored tile anchor.
+    const strength=installed?0:candidate.surfaces.reduce((gain,face)=>
+      gain*Math.sqrt(Math.max(...(scene.materials[face.id]?.reflection??[0]))),1)/
+      Math.max(scene.config.referenceDistance,imageDistance(anchor,candidate.surfaces,anchor));
+    return {candidate,index,order:Math.min(3,candidate.surfaces.length),strength};
+  }).sort((a,b)=>b.strength-a.strength||a.index-b.index);
+  const kept=[],counts=[0,0,0,0],quotas=[0,5,4,2];
+  for(const row of ranked)if(kept.length<limit-1&&counts[row.order]<quotas[row.order]){
+    kept.push(row);counts[row.order]++;
+  }
+  for(const row of ranked){
+    if(kept.length===limit-1)break;
+    if(!kept.includes(row))kept.push(row);
+  }
+  kept.sort((a,b)=>a.index-b.index);
+  return [candidates[0],...kept.map(row=>row.candidate)];
+}
+
 export function fleetReflectionSelector(scene,candidates){
   const groups=[[],[],[],[]],recent=new Map();
   for(const candidate of candidates){
