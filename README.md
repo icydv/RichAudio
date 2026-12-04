@@ -60,6 +60,8 @@ My independent **Windows development audio host plays incrementally rendered syn
 
 ## Follow the project
 
+See the [playable pre-alpha goal](docs/PLAYABLE_PRE_ALPHA.md) for what the first tester build needs to deliver.
+
 If you're interested in where I'm taking RichAudio, watch or star this repository to follow my progress.
 
 For the technical side of my work, see the [roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [research](GTA_AUDIO_RESEARCH.md) and [known challenges](RISKS.md).
