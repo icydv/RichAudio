@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/PLAYABLE_PRE_ALPHA.md">Pre-alpha goal</a> ·
   <a href="docs/DEVELOPMENT_PROGRESS.md">Progress</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
@@ -25,6 +26,10 @@ I'm building **RichAudio** as an audio overhaul for **GTA V Enhanced**. My goal 
 These are my design goals. I'm targeting **PC single-player first**; future **FiveM support** is still exploratory. I'm not building RichAudio for GTA Online.
 
 ## Development progress
+
+**4 December 2026 · Full offline traffic workload passed.** The compiled Story Mode development package completed four offline traffic runs, including both two-minute runs, with zero hard playback deadline misses or buffer underruns. In a matched replay, the Bison became audible 117 ms sooner. The local setup work has prepared 766 sound banks from an installed copy of the game.
+
+The next step is making that renderer work with the sounds and surfaces GTA is actually using during a normal drive, with a reliable return to GTA audio when RichAudio stops. The [playable pre-alpha goal](docs/PLAYABLE_PRE_ALPHA.md) describes the build I want to put in testers' hands and how I'll judge whether it's ready.
 
 **1 November 2026 · First live vehicle audio.** I heard RichAudio's Bati engine and exhaust audio running in GTA V Enhanced Story Mode, driven by live gameplay telemetry.
 
