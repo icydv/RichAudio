@@ -148,18 +148,43 @@ function renderReturns(scene, positions=[request.sources[0]]) {
   return {geometry, pcm:pcm.digest('hex')};
 }
 
+function sceneWorkerReadiness() {
+  const startup = Promise.withResolvers();
+  let waiting = true;
+  return {
+    ready: startup.promise,
+    handle(status) {
+      if (!waiting) return false;
+      if (status.worker?.failed) {
+        waiting = false;
+        startup.reject(Error(status.worker.failure));
+      } else if (status.worker?.ready) {
+        waiting = false;
+        startup.resolve();
+      }
+      return true;
+    }
+  };
+}
+
 test('the owned worker publishes the same finite routes, stereo PCM and viewer geometry', async () => {
+  const startup = sceneWorkerReadiness();
   const delivery = Promise.withResolvers();
   const service = new InstalledSceneService01({session:request.session, config:cache,
     onScene(scene, receipt) { delivery.resolve({scene, receipt}); },
-    onStatus(status) { if (status.worker?.failed) delivery.reject(Error(status.worker.failure)); }});
+    onStatus(status) {
+      if (!startup.handle(status) && status.worker?.failed) delivery.reject(Error(status.worker.failure));
+    }});
   const probe = bindInstalledStaticSceneWorker01(service.worker, {session:request.session});
   let raw;
   service.worker.on('message', message => {
     if (message.type === 'scene') raw = message;
   });
-  const timeout = setTimeout(() => delivery.reject(Error('Timed out waiting for the installed scene')), 5000);
+  let timeout;
   try {
+    // The observation lease starts after the worker has opened the cache.
+    await startup.ready;
+    timeout = setTimeout(() => delivery.reject(Error('Timed out waiting for the installed scene')), 5000);
     service.updateWindow({...request, prepareSoundMapGeometry01:true});
     const {scene, receipt} = await delivery.promise;
     assert.equal(receipt.lifecycle01.workerProfile01.transfer.packedFaces, 513);
@@ -186,10 +211,14 @@ test('the owned worker publishes the same finite routes, stereo PCM and viewer g
 
 test('ten moving emitters renew an identical street cube from the admitted supports', async () => {
   let delivery, lastStatus;
+  const startup = sceneWorkerReadiness();
   const service = new InstalledSceneService01({session:request.session, config:cache,
     unmanagedIntervalMs01:150, includeStatusHistory:false,
     onScene(scene, receipt) { delivery.resolve({scene, receipt}); },
-    onStatus(status) { lastStatus=status; if (status.worker?.failed) delivery.reject(Error(status.worker.failure)); }});
+    onStatus(status) {
+      lastStatus=status;
+      if (!startup.handle(status) && status.worker?.failed) delivery?.reject(Error(status.worker.failure));
+    }});
   const read = async (i, options = {}) => {
     const current = {...request, surroundingWorkset01:true, localSurfaceTarget01:640,
       sources:Array.from({length:10}, (_,j)=>[-4 + i * .2, j * .09, 1]), geometryTimeMs:i * 160,
@@ -215,6 +244,7 @@ test('ten moving emitters renew an identical street cube from the admitted suppo
     } finally { clearTimeout(timeout); }
   };
   try {
+    await startup.ready;
     const first = await read(0);
     const layout=Array.from({length:10},(_,j)=>'car-'+Math.floor(j/2)+'-'+(j%2?'exhaust':'engine'));
     const poses=Array.from({length:10},(_,j)=>[-4,j*.09,1]);
