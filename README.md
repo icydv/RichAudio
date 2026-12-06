@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="docs/PLAYABLE_PRE_ALPHA.md">Pre-alpha goal</a> ·
+  <a href="docs/SOUND_PROFILE.md">Sound profile</a> ·
   <a href="docs/DEVELOPMENT_PROGRESS.md">Progress</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·

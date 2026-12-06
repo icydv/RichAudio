@@ -1,5 +1,7 @@
 # Acoustic design
 
+The [sound profile](docs/SOUND_PROFILE.md) defines the detailed audible target, physical-fidelity priorities and listening criteria. This document describes the acoustic design; the profile states the experience those mechanisms should deliver.
+
 ## Immersion-first design contract
 
 The long-term objective is convincing physical presence, scale and character across the whole world: road vehicles, rotorcraft, jets, sirens, gunfire, explosions, backfires, weather, ambience and interiors. These are aspirations, not completed acoustic features. The current telemetry-only checkpoint produces no sound. Source Sound System, Acoustic World Simulation and Perceptual Rendering/Mixing have distinct responsibilities as defined in [ARCHITECTURE.md](ARCHITECTURE.md).
