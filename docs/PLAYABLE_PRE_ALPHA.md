@@ -4,6 +4,8 @@ The deliverable is an installable RichAudio build for GTA V Enhanced Story Mode 
 
 ## What the drive should sound like
 
+The [sound profile](SOUND_PROFILE.md) expands this goal into vehicle character, physical behaviour and repeatable listening criteria. Its targets are not claims that the current build already meets them.
+
 I want to hear a vehicle on the next street before I see it. As it turns the corner, the direct sound opens up. As it passes and goes away, its sound recedes naturally. An open road, a street lined with buildings and a tunnel should each sound different because of the space around the listener and the vehicle.
 
 RichAudio should start from each vehicle's own sounds and calculate what reaches the listener as the world moves. Distance, travel time, obstruction, reflections and sound travelling around edges come from the source, listener and surrounding geometry. A preset echo or reverb picked for the area does not meet the goal.
