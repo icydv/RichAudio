@@ -59,3 +59,10 @@ test('does not manufacture a return for an unassigned material',()=>{
  assert.equal(solve(field,[support]).status,'material-unknown');
  assert.equal(solve(field).status,'renderable');
 });
+
+test('a calculated return never asserts observed activation or installed freshness',()=>{
+ const path=solve(scene([floor]),[support]);
+ assert.equal(path.geometryEvidence,'retained-physical-model');
+ assert.equal(path.visibility,'conditional-retained-path');
+ assert.equal(path.runtimeActivationVerified,false);
+});

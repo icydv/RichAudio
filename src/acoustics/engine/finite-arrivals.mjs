@@ -68,6 +68,11 @@ export function finiteArrival(field,source,receiver,surfaces,emission) {
   const path=finishPath({status:'prepared-path',scene:field,source,listener:{position,right:receiver.right},
     arrivalTime:emission+delay,candidate:{id:identity,surfaces},state:source,emission,
     residual:Math.abs(delay-geometry.distance/343),geometry},queries);
+  if (path.status==='renderable') {
+    path.geometryEvidence='retained-physical-model';
+    path.visibility='conditional-retained-path';
+    path.runtimeActivationVerified=false;
+  }
   path.receiver=position;
   path.faces=surfaces.map(s=>s.id);
   path.surfaceTests=queries.reduce((sum,q)=>sum+q.surfaceTests,0);
