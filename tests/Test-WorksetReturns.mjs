@@ -52,3 +52,20 @@ test('rejects impossible higher order images before allocating full paths',()=>{
  assert.ok(r.proposals>r.paths.length);
  assert.deepEqual(r.paths.map(p=>p.order),[0]);
 });
+
+test('a finite wall can return sound around a screen that blocks the direct path',()=>{
+ const screen=[[0,-1,0],[0,1,0],[0,0,4]];
+ const vertices=new Float64Array([screen,right].flat(2));
+ const index=new FiniteVisibility({vertices,bounds});
+ const field=createFiniteField({index,bounds,regions:[{id:'scene',bounds,kind:'receiver'}],materials:[energy,energy]});
+ const w=new ReflectorWorksets(field,vertices);
+ w.prepare();
+ const covered=w.query(source,ear,0,{order:1});
+ assert.equal(covered.direct.status,'blocked-no-modelled-path');
+ assert.deepEqual(covered.direct.hits.map(h=>h.face),[0]);
+ assert.deepEqual(covered.paths.map(p=>p.faces),[[1]]);
+ assert.ok(Math.abs(covered.paths[0].distance-Math.sqrt(52))<1e-8);
+ const around=w.query({...source,position:[1,0,1.5]},ear,.01,{order:1});
+ assert.ok(around.paths.some(p=>p.order===0));
+ assert.ok(around.paths.some(p=>p.order===1));
+});
