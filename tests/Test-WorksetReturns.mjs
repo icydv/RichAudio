@@ -44,3 +44,11 @@ test('returns silence beyond prepared coverage and keeps stable identities acros
  assert.deepEqual(first.paths.map(p=>p.id).sort(),next.paths.map(p=>p.id).sort());
  assert.equal(w.query(source,{...ear,position:[61,0,1]},.02).paths.length,0);
 });
+
+test('rejects impossible higher order images before allocating full paths',()=>{
+ const w=make();
+ const r=w.query({...source,position:[31,0,1.5]},{...ear,position:[35,0,1.5]},0);
+ assert.ok(r.earlyRejected>0);
+ assert.ok(r.proposals>r.paths.length);
+ assert.deepEqual(r.paths.map(p=>p.order),[0]);
+});

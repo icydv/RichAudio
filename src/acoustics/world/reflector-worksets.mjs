@@ -28,6 +28,30 @@ function nominate(planes,indices,x,y,z) {
   return scored;
 }
 
+// A valid sequence must first intersect its final finite face when unfolded.
+// This broad phase only removes impossible images. Surviving paths still go
+// through the per-leg solver, including all competing and unknown triangles.
+function possibleSequence(p,source,ear,sound,limit,a,b,c) {
+  let x=source[0],y=source[1],z=source[2],i;
+  const n=c===null?2:3;
+  for (let j=0;j<n;j++) {
+    i=(j===0?a:j===1?b:c)*stride;
+    const d=2*(x*p[i]+y*p[i+1]+z*p[i+2]+p[i+3]);
+    x-=d*p[i];y-=d*p[i+1];z-=d*p[i+2];
+  }
+  const l=ear.position,v=ear.velocity;
+  x-=l[0];y-=l[1];z-=l[2];
+  const b0=x*v[0]+y*v[1]+z*v[2];
+  const dt=(Math.sqrt(b0*b0+sound*(x*x+y*y+z*z))-b0)/sound;
+  if (dt>limit+1e-8) return false;
+  const rx=l[0]+dt*v[0],ry=l[1]+dt*v[1],rz=l[2]+dt*v[2];
+  x-=dt*v[0];y-=dt*v[1];z-=dt*v[2];
+  const den=x*p[i]+y*p[i+1]+z*p[i+2];
+  if (Math.abs(den)<1e-7) return true;
+  const t=-(rx*p[i]+ry*p[i+1]+rz*p[i+2]+p[i+3])/den;
+  return t>=0&&t<=1&&finiteContact(p,i,rx+t*x,ry+t*y,rz+t*z);
+}
+
 export class ReflectorWorksets {
   constructor(field,vertices,{minimumArea=.2,maxFaces=250000,maxReferences=12000000}={}) {
     if (!(vertices instanceof Float64Array)||field.materials.length*9!==vertices.length ||
@@ -130,7 +154,7 @@ export class ReflectorWorksets {
         maximum<1||maximum>64) throw new Error('reflection search budget');
     const a=source.position,b=ear.position,v=ear.velocity;
     const paths=[], refused={};
-    const stats={paths,refused,tests:0,proposals:0,capacity:0};
+    const stats={paths,refused,tests:0,proposals:0,earlyRejected:0,capacity:0};
     if (!inBox(a,this.field.tile.bounds)||!inBox(b,this.field.tile.bounds)) {
       refused.outside=1;
       return stats;
@@ -183,13 +207,23 @@ export class ReflectorWorksets {
       for (const {k} of picks) {
         const f=this.face(k);
         if (planes.has(f.plane)) continue;
-        selected.push(f);planes.add(f.plane);
+        selected.push(k);planes.add(f.plane);
         if (selected.length>=pairLimit) break;
       }
       const more=selected.slice(0,tripleLimit);
-      for (const f of selected) for (const g of selected) if (f!==g) consider([f,g]);
+      const propose=(f,g,h)=>{
+        if (!possibleSequence(p,a,ear,sound,limit,f,g,h)) {
+          stats.earlyRejected++;
+          stats.proposals++;
+          return;
+        }
+        const seq=[this.face(f),this.face(g)];
+        if (h!==null) seq.push(this.face(h));
+        consider(seq);
+      };
+      for (const f of selected) for (const g of selected) if (f!==g) propose(f,g,null);
       if (order===3) for (const f of more) for (const g of more) if (f!==g)
-        for (const h of more) if (g!==h) consider([f,g,h]);
+        for (const h of more) if (g!==h) propose(f,g,h);
     }
     if (paths.length>maximum) {
       paths.sort((a,b)=>Number(a.order>0)-Number(b.order>0)||Math.max(...b.bands)-Math.max(...a.bands));

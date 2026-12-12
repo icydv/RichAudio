@@ -54,22 +54,93 @@ function coplanar(start, end, data, o, nx, ny, nz) {
   return lo<=hi;
 }
 
-function partition(ids, centres, axis, start, end, target) {
-  let left=start, right=end-1;
-  while (left<right) {
-    let a=left, b=right;
-    const pivot=centres[3*ids[(a+b)>>>1]+axis];
-    while (a<=b) {
-      while (centres[3*ids[a]+axis]<pivot) a++;
-      while (centres[3*ids[b]+axis]>pivot) b--;
-      if (a<=b) {
-        const tmp=ids[a]; ids[a++]=ids[b]; ids[b--]=tmp;
+// Bin centroid candidates along each axis, but score the full face bounds.
+// Large crossing faces can otherwise keep entire streets of small faces active.
+function hierarchy(ids,data,centres) {
+  const bins=12, slots=Math.max(2,2*ids.length+2);
+  const boxes=new Float64Array(6*slots), ranges=new Uint32Array(2*slots);
+  const faceBounds=new Float64Array(ids.length*6);
+  const scratch=new Float64Array(bins*6), counts=new Uint32Array(bins);
+  const leftCost=new Float64Array(bins), min=new Float64Array(3), max=new Float64Array(3);
+  let last=1;
+  for (let i=0;i<ids.length;i++) for (let k=0;k<3;k++) {
+    const j=9*i+k,x=data[j];
+    faceBounds[6*i+k]=Math.min(x,x+data[j+3],x+data[j+6]);
+    faceBounds[6*i+k+3]=Math.max(x,x+data[j+3],x+data[j+6]);
+  }
+  function include(dst,k,src,j) {
+    dst[k]=Math.min(dst[k],src[j]);dst[k+3]=Math.max(dst[k+3],src[j+3]);
+    dst[k+1]=Math.min(dst[k+1],src[j+1]);dst[k+4]=Math.max(dst[k+4],src[j+4]);
+    dst[k+2]=Math.min(dst[k+2],src[j+2]);dst[k+5]=Math.max(dst[k+5],src[j+5]);
+  }
+  function reset(dst,k) {
+    dst[k]=dst[k+1]=dst[k+2]=Infinity;
+    dst[k+3]=dst[k+4]=dst[k+5]=-Infinity;
+  }
+  function area(k) {
+    const x=boxes[k+3]-boxes[k],y=boxes[k+4]-boxes[k+1],z=boxes[k+5]-boxes[k+2];
+    return x*y+y*z+x*z;
+  }
+  function build(node,start,end,depth) {
+    const at=node*6;
+    reset(boxes,at);
+    min.fill(Infinity);max.fill(-Infinity);
+    for (let i=start;i<end;i++) {
+      const h=ids[i];
+      include(boxes,at,faceBounds,h*6);
+      for (let k=0;k<3;k++) {
+        const x=centres[h*3+k];
+        min[k]=Math.min(min[k],x);max[k]=Math.max(max[k],x);
       }
     }
-    if (target<=b) right=b;
-    else if (target>=a) left=a;
-    else return;
+    if (end-start<=5) {
+      ranges[node*2]=start;ranges[node*2+1]=end;
+      return;
+    }
+    let best=Infinity, axis=-1, cut=0;
+    for (let k=0;k<3&&depth<42;k++) {
+      const span=max[k]-min[k];
+      if (span<1e-10) continue;
+      const scale=bins/span;
+      counts.fill(0);
+      for (let b=0;b<bins;b++) reset(scratch,b*6);
+      for (let i=start;i<end;i++) {
+        const h=ids[i], b=Math.min(bins-1,Math.floor((centres[h*3+k]-min[k])*scale));
+        counts[b]++;
+        include(scratch,6*b,faceBounds,h*6);
+      }
+      let n=0;
+      reset(boxes,0);
+      for (let b=0;b<bins-1;b++) {
+        n+=counts[b];
+        include(boxes,0,scratch,6*b);
+        leftCost[b]=area(0)*n;
+      }
+      n=0;
+      reset(boxes,0);
+      for (let b=bins-1;b>0;b--) {
+        n+=counts[b];
+        include(boxes,0,scratch,6*b);
+        const score=area(0)*n+leftCost[b-1];
+        if (score<best) {
+          best=score;axis=k;cut=min[k]+b/scale;
+        }
+      }
+    }
+    let mid=start;
+    if (axis>=0) for (let i=start;i<end;i++) {
+      const h=ids[i];
+      if (centres[h*3+axis]<cut) {ids[i]=ids[mid];ids[mid++]=h;}
+    }
+    if (mid===start||mid===end) mid=(start+end)>>>1;
+    const child=last+1;
+    last+=2;
+    ranges[node*2]=child;
+    build(child,start,mid,depth+1);
+    build(child+1,mid,end,depth+1);
   }
+  if (ids.length) build(1,0,ids.length,0);
+  return {boxes:boxes.slice(0,(last+1)*6),ranges:ranges.slice(0,(last+1)*2)};
 }
 
 export class FiniteVisibility {
@@ -98,30 +169,8 @@ export class FiniteVisibility {
         data[j+5]*data[j+6]-data[j+3]*data[j+8],data[j+3]*data[j+7]-data[j+4]*data[j+6])<1e-12)
         throw new Error('degenerate triangle');
     }
-    const slots=2*2**Math.ceil(Math.log2(Math.max(1,n/8)));
-    const boxes=this.#box=new Float64Array(6*slots), ranges=this.#ranges=new Uint32Array(2*slots);
-    function build(node, start, end) {
-      const at=node*6;
-      for (let k=0;k<3;k++) {
-        let lo=Infinity, hi=-Infinity;
-        for (let i=start;i<end;i++) {
-          const j=9*ids[i]+k,x=data[j];
-          lo=Math.min(lo,x,x+data[j+3],x+data[j+6]);
-          hi=Math.max(hi,x,x+data[j+3],x+data[j+6]);
-        }
-        boxes[at+k]=lo; boxes[at+k+3]=hi;
-      }
-      if (end-start<=8) {
-        ranges[2*node]=start; ranges[2*node+1]=end;
-        return;
-      }
-      let axis=0;
-      for (let k=1;k<3;k++) if (boxes[at+3+k]-boxes[at+k]>boxes[at+3+axis]-boxes[at+axis]) axis=k;
-      const mid=(start+end)>>>1;
-      partition(ids,centres,axis,start,end,mid);
-      build(2*node,start,mid); build(2*node+1,mid,end);
-    }
-    if (n) build(1,0,n);
+    const tree=hierarchy(ids,data,centres);
+    this.#box=tree.boxes;this.#ranges=tree.ranges;
   }
 
   get bytes() {
@@ -137,7 +186,7 @@ export class FiniteVisibility {
       if (min[0]>b[o+3] || min[1]>b[o+4] || min[2]>b[o+5] ||
           max[0]<b[o] || max[1]<b[o+1] || max[2]<b[o+2]) continue;
       const end=range[node*2+1];
-      if (!end) {stack.push(node*2,node*2+1);continue;}
+      if (!end) {stack.push(range[2*node],range[2*node]+1);continue;}
       faces: for (let i=range[node*2];i<end;i++) {
         const face=this.#order[i];
         for (let k=0;k<3;k++) {
@@ -169,7 +218,7 @@ export class FiniteVisibility {
       const node=stack.pop(), at=node*6;
       if (!slab(b[at],b[at+1],b[at+2],b[at+3],b[at+4],b[at+5],x,y,z,ix,iy,iz)) continue;
       const last=ranges[2*node+1];
-      if (!last) {stack.push(2*node,2*node+1);continue;}
+      if (!last) {stack.push(ranges[2*node],ranges[2*node]+1);continue;}
       for (let i=ranges[2*node];i<last;i++) {
         q.surfaceTests++;
         const face=this.#order[i],o=9*face;

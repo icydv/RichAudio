@@ -50,3 +50,21 @@ test('rotated thin triangles and back faces still block',()=>{
   assert.ok(Math.abs(q.hits[0].t-.5)<1e-8);
  }
 });
+
+test('isolates long faces among dense short panels without losing contacts',()=>{
+ const vertices=[];
+ for(let i=0;i<4096;i++) {
+   const x=(i%64)*.2-6,y=Math.floor(i/64)*.2-6;
+   vertices.push(x,y,0,x+.1,y,0,x,y+.1,0);
+   if(i%23===0)vertices.push(x-4,y,-5,x+4,y,-5,x,y+.01,10);
+ }
+ const field=new FiniteVisibility({vertices:new Float64Array(vertices),bounds:hull});
+ let worst=0;
+ for(let i=0;i<64;i++){
+   const y=i*.2-5.97;
+   const q=field.segment([-10,y,2],[10,y,2]);
+   assert.equal(q.hits.length,0);
+   worst=Math.max(worst,q.surfaceTests);
+ }
+ assert.ok(worst<=40,'small ground panels tested for elevated ray '+worst);
+});
