@@ -53,3 +53,20 @@ test('streaming bands match the existing renderer and changes taper continuously
  assert.ok(Math.max(...samples)>.39);
  assert.ok(Math.max(...samples.slice(1).map((x,i)=>Math.abs(x-samples[i])))<.005);
 });
+
+test('a late arrival does not lend its deadline to unrelated samples in a packet',()=>{
+ const s=new ArrivalHistory([1]);
+ const impulse=empty();impulse[511]=1;
+ const paths=[[path(65,0,1)]];
+ s.next([impulse],paths,250);
+ s.next([empty()],paths,260);
+ const r=s.next([empty()],paths,270);
+ assert.equal(r.deadline,250);
+ assert.equal(r.sliceStarts.length,16);
+ assert.equal(r.sliceStarts[0],Infinity);
+ // Sample 511 + 65 arrives at frame 64 of the next block. The last
+ // nonzero sample of each group must still be inside its original lease.
+ assert.ok(r.sliceStarts[2]<=250-1/48);
+ assert.ok(r.sliceStarts[2]>=250-32/48);
+ assert.equal(r.sliceStarts[15],Infinity);
+});

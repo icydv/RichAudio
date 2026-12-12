@@ -96,12 +96,21 @@ export class ArrivalHistory {
       q.fill(0,offset,offset+frames*2);
     }
     let deadline=Infinity;
+    // The 512-frame packet, 1056-frame prime and 480-frame callbacks meet
+    // on 32-frame boundaries. For each group keep its latest permissible
+    // start, computed from the original deadlines of the actual arrivals.
+    const sliceStarts=new Float64Array(frames/32).fill(Infinity);
     for (let j=0;j<frames;j++) {
       const slot=(this.cursor+j)&mask;
-      if (this.deadlines[slot]) deadline=Math.min(deadline,this.deadlines[slot]);
+      if (this.deadlines[slot]) {
+        deadline=Math.min(deadline,this.deadlines[slot]);
+        const group=j>>>5;
+        sliceStarts[group]=Math.min(sliceStarts[group],this.deadlines[slot]-((j&31)+1)*1000/sampleRate);
+      }
       this.deadlines[slot]=0;
     }
     result.deadline=deadline;
+    result.sliceStarts=sliceStarts;
     this.cursor+=frames;
     return result;
   }
